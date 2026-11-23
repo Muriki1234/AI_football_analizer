@@ -3,6 +3,9 @@ import { render, waitFor, fireEvent, act } from '@testing-library/react';
 import MinimapOverlay from '../MinimapOverlay';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
+vi.mock('react-icons/hi2', () => ({ HiExclamationTriangle: () => null, HiArrowsPointingOut: () => null }));
+vi.mock('../../i18n/LanguageContext', () => ({ useLanguage: () => ({ lang: 'zh' }) }));
+
 describe('MinimapOverlay', () => {
     let videoRef;
     let mockFetch;
@@ -21,7 +24,9 @@ describe('MinimapOverlay', () => {
                     [{ id: 1, x: 5000, y: 3400, t: 1 }]
                 ],
                 sample_stride: 1,
-                sample_indices: [0]
+                sample_indices: [0],
+                approximate_samples: [true],
+                approximate_running: { 1: { distance_m: 12, average_speed_kmh: 8, included_seconds: 5 } }
             }),
         });
         global.fetch = mockFetch;
@@ -47,10 +52,16 @@ describe('MinimapOverlay', () => {
         const { container } = render(
             <MinimapOverlay dataUrl="minimap.json" videoRef={videoRef} visible={true} />
         );
-        expect(mockFetch).toHaveBeenCalledWith('minimap.json');
+        expect(mockFetch).toHaveBeenCalledWith('minimap.json', { headers: expect.anything() });
         
         const minimapDiv = container.querySelector('.minimap-overlay');
         expect(minimapDiv).toBeInTheDocument();
+    });
+
+    it('displays estimated running data in the expanded view', async () => {
+        const view = render(<MinimapOverlay dataUrl="minimap.json" videoRef={videoRef} visible expanded />);
+        expect(await view.findByText('估算跑动数据')).toBeInTheDocument();
+        expect(view.getByText(/12 m/)).toBeInTheDocument();
     });
 
     it('returns null if not visible', () => {

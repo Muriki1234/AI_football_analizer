@@ -1651,6 +1651,7 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                 session_id, tracks, tracked_bboxes, team_control,
                 team_assigner.team_colors, fps, total, output_dir,
                 match_periods=_periods_for_export, target_positions=target_positions,
+                approximate_video_path=video_path if os.getenv("FOOTNOVA_APPROX_MINIMAP", "1") == "1" else None,
             )
             overlay_url = _export_overlay_json(
                 session_id, tracks, tracked_bboxes, fps, total, output_dir, _vid_w, _vid_h, team_assigner.team_colors
@@ -2044,7 +2045,8 @@ def _compute_player_summary(tracks: dict, tracked_bboxes: dict,
 def _export_position_jsons(session_id: str, tracks: dict, tracked_bboxes: dict,
                             team_control: list, team_colors: dict, fps: float,
                             total: int, output_dir: Path,
-                            match_periods: list | None = None, target_positions=None) -> tuple[str | None, str | None]:
+                            match_periods: list | None = None, target_positions=None,
+                            approximate_video_path=None) -> tuple[str | None, str | None]:
     """
     Export two compact JSON files for the frontend canvas overlays:
 
@@ -2223,6 +2225,21 @@ def _export_position_jsons(session_id: str, tracks: dict, tracked_bboxes: dict,
         "pitch":     {"length": pitch_length, "width": pitch_width, "unit": "cm"},
         "positions": tracked_positions,
     }
+
+    if approximate_video_path and 0 < fps and total / fps <= 180 and any(
+        not any(dot["id"] != -1 for dot in frame) for frame in minimap_frames
+    ):
+        try:
+            from .grassroots_preview import analyze as analyze_grassroots
+            from .grassroots_minimap_export import add_approximate_minimap
+
+            estimates = analyze_grassroots(
+                approximate_video_path, tracked_players=tracks["players"],
+                keypoint_model_path=get_keypoint_model_path(),
+            )
+            add_approximate_minimap(minimap_payload, estimates, tracks["players"])
+        except Exception as exc:
+            print(f"[WARN] Approximate minimap unavailable (non-fatal): {exc}")
 
     # Write locally first
     mm_local = output_dir / "minimap_positions.json"

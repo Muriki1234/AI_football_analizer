@@ -14,8 +14,8 @@ import { useLanguage } from '../i18n/LanguageContext';
  */
 const STORAGE_KEY = 'pitchlogic.minimapPos';
 
-export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand }) {
-    const { language } = useLanguage();
+export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, expanded = false }) {
+    const { lang: language } = useLanguage();
     const canvasRef = useRef(null);
     const wrapperRef = useRef(null);
     const dragRef = useRef(null);
@@ -249,7 +249,9 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand })
             // 取前后两帧 + 插值比例
             const { a, b, alpha } = pickInterp(targetFrame);
             const frameA = data.frames?.[a] || [];
-            const frameB = data.frames?.[b] || [];
+            const approximate = Boolean(data.approximate_samples?.[a]);
+            const sameProjection = approximate === Boolean(data.approximate_samples?.[b]);
+            const frameB = sameProjection ? data.frames?.[b] || [] : [];
             const mapB = toMap(frameB);
             const ballA = data.ball?.[a];
             const ballB = data.ball?.[b];
@@ -257,6 +259,11 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand })
 
             ctx.clearRect(0, 0, W, H);
             drawPitch();
+            if (approximate) {
+                ctx.fillStyle = '#fbbf24';
+                ctx.font = '12px sans-serif';
+                ctx.fillText(language === 'zh' ? '估算站位' : 'Estimated positions', 12, 20);
+            }
 
             // ── Players ─────────────────────────────────────────────────
             // 用 frameA 里的球员作为基准（每个 id 在 frameA 都有就插值，
@@ -321,7 +328,7 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand })
         };
         raf = requestAnimationFrame(tick);
         return () => cancelAnimationFrame(raf);
-    }, [visible, data, videoRef]);
+    }, [visible, data, videoRef, language]);
 
     if (!visible || !dataUrl) return null;
 
@@ -342,6 +349,16 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand })
                 ref={canvasRef}
                 style={{ display: 'block' }}
             />
+            {expanded && Object.keys(data?.approximate_running || {}).length > 0 && (
+                <details style={{ background: '#172139', color: '#e2e8f0', padding: '8px', maxHeight: '145px', overflowY: 'auto' }}>
+                    <summary>{language === 'zh' ? '估算跑动数据' : 'Estimated running data'}</summary>
+                    {Object.entries(data.approximate_running).map(([track, estimate]) => (
+                        <div key={track}>
+                            {language === 'zh' ? '轨迹' : 'Track'} {track} · {estimate.distance_m} m · {estimate.average_speed_kmh} km/h · {estimate.included_seconds} s
+                        </div>
+                    ))}
+                </details>
+            )}
             {data && !data.frames?.some(f => f && f.length > 0) && (
                 <div style={{
                     position: 'absolute',
@@ -389,5 +406,6 @@ MinimapOverlay.propTypes = {
     dataUrl: PropTypes.string,
     videoRef: PropTypes.shape({ current: PropTypes.any }),
     visible: PropTypes.bool,
-    onExpand: PropTypes.func
+    onExpand: PropTypes.func,
+    expanded: PropTypes.bool
 };
