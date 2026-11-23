@@ -8,7 +8,6 @@ import json
 
 import cv2
 import numpy as np
-from scipy.optimize import linear_sum_assignment
 
 from .grassroots_camera_motion import background_affine
 from .grassroots_preview_field import (
@@ -59,6 +58,8 @@ class Players:
         current = np.array([self.foot(box) for box in boxes]).reshape(-1, 2)
         assigned = {}
         if len(prior) and len(current):
+            from scipy.optimize import linear_sum_assignment
+
             predicted = project(motion, prior)
             distances = np.linalg.norm(predicted[:, None] - current[None, :], axis=2)
             old_height = np.array([box[3] - box[1] for _, box in active])
