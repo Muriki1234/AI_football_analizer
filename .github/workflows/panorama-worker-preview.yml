@@ -1,0 +1,30 @@
+name: Build panorama preview worker
+on:
+  push:
+    branches:
+      - codex/footnova-panorama-worker
+permissions:
+  contents: read
+  packages: write
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build preview layer over the existing worker runtime
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          mkdir -p "${RUNNER_TEMP}/panorama-worker"
+          git archive HEAD server | tar -x -C "${RUNNER_TEMP}/panorama-worker"
+          cat > "${RUNNER_TEMP}/panorama-worker/Dockerfile" <<'DOCKERFILE'
+          FROM ghcr.io/muriki1234/ai-football-assistant@sha256:55c36e9d215db3f944e90b75951d2a71515aaecdf6f7b6d18d3e5f232ddb8c1d
+          COPY server /app/server
+          ENV FOOTNOVA_PANORAMA_MINIMAP=1
+          RUN python -m unittest server.pipeline.test_samurai_kinematics server.pipeline.test_target_player_continuous_kinematic_accumulator
+          DOCKERFILE
+          image="ghcr.io/muriki1234/ai-football-assistant:panorama-preview-${GITHUB_SHA:0:12}"
+          docker buildx build --platform linux/amd64 --tag "$image" --push "${RUNNER_TEMP}/panorama-worker"
