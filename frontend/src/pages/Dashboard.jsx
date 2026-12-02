@@ -161,6 +161,7 @@ export default function Dashboard() {
         };
     }, [sessionId, drawerOpen]);
     const [minimapOn, setMinimapOn] = useState(false);
+    const [panoramaFit, setPanoramaFit] = useState(null);
     const [overlayOn, setOverlayOn] = useState(true);
     const [aiGenerating, setAiGenerating] = useState(false);
     const [aiGeneratingMode, setAiGeneratingMode] = useState(null); // 'team' | 'player' | null
@@ -597,6 +598,8 @@ export default function Dashboard() {
     };
 
     const minimapDataUrl = resolveTelemetryUrl(session?.minimap_data_url, 'minimap_positions.json');
+    const panoramaCalibration = panoramaFit?.url === minimapDataUrl ? panoramaFit.fit : null;
+    const applyPanoramaCalibration = fit => setPanoramaFit({ url: minimapDataUrl, fit });
     const overlayDataUrl = resolveTelemetryUrl(session?.overlay_data_url, 'overlay_bboxes.json');
     const heatmapDataUrl = resolveTelemetryUrl(session?.heatmap_data_url, 'heatmap_positions.json');
     const spatialRadarUrl = resolveTelemetryUrl(session?.spatial_radar_url, 'spatial_radar.json');
@@ -1009,6 +1012,8 @@ export default function Dashboard() {
                                 />
                                 <MinimapOverlay
                                     dataUrl={minimapDataUrl}
+                                    panoramaCalibration={panoramaCalibration}
+                                    onPanoramaCalibration={applyPanoramaCalibration}
                                     videoRef={heroVideoRef}
                                     visible={minimapOn}
                                     onExpand={() => setMinimapExpanded(true)}
@@ -1630,6 +1635,8 @@ export default function Dashboard() {
                     <div className="minimap-board" onClick={(e) => e.stopPropagation()}>
                         <MinimapOverlay
                             dataUrl={minimapDataUrl}
+                                    panoramaCalibration={panoramaCalibration}
+                                    onPanoramaCalibration={applyPanoramaCalibration}
                             videoRef={heroVideoRef}
                             visible={true}
                             expanded={true}

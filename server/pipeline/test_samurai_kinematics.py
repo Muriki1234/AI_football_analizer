@@ -33,6 +33,29 @@ class SamuraiKinematicsTests(unittest.TestCase):
         self.assertEqual(result['speed_reliability'], 'ok')
         self.assertEqual(result['by_segment'][0]['total_distance_m'], 2.9)
 
+    def test_legacy_summaries_distinguish_unknown_from_measured_zero(self):
+        source = Path(__file__).with_name('tasks.py')
+        names = {'_speed_fields', '_summary_for_range', '_compute_player_summary'}
+        nodes = [node for node in ast.parse(source.read_text()).body
+                 if isinstance(node, ast.FunctionDef) and node.name in names]
+        env = {'__name__': 'server.pipeline.tasks', '__package__': 'server.pipeline',
+               'np': np, '_MATCH_SEGMENT_TYPES': {'match'},
+               '_find_matched_player': lambda players, _: players[1],
+               '_clean_speed': lambda speed: speed}
+        exec(compile(ast.Module(nodes, []), str(source), 'exec'), env)
+        segments = [{'type': 'match', 'start_frame': 0, 'end_frame': 30,
+                     'start_sec': 0, 'end_sec': 3}]
+        for positions, expected in [({}, None), ({0:[20,34], 29:[20,34]}, None),
+                                    (dict.fromkeys(range(30), [20,34]), 0.0)]:
+            with self.subTest(positions=len(positions)):
+                tracks = {'players': [{1: {'position_transformed': positions.get(frame)}}
+                                      for frame in range(30)]}
+                overall = env['_compute_player_summary'](tracks, self.boxes, [0]*30,
+                                                         fps=10, segments=segments)
+                for metrics in (overall, overall['by_segment'][0]):
+                    for field in ('total_distance_m', 'avg_speed_kmh', 'max_speed_kmh'):
+                        self.assertEqual(metrics[field], expected, field)
+
     def test_missing_calibration_is_not_zero_meters(self):
         points = project_target_positions(self.boxes, [None]*30)
         result = target_motion_summary(self.boxes, points, [(0,30)], 10)
@@ -118,6 +141,36 @@ class SamuraiKinematicsTests(unittest.TestCase):
             heatmap=json.loads((Path(d)/'heatmap_positions.json').read_text())
             self.assertGreater(len(heatmap['positions']),0)
             self.assertTrue(all(any(p.get('tr') for p in frame) for frame in minimap['frames']))
+
+
+    def test_relative_minimap_highlights_selected_player_after_three_minutes(self):
+        source = Path(__file__).with_name('tasks.py')
+        node = next(node for node in ast.parse(source.read_text()).body
+                    if isinstance(node, ast.FunctionDef) and node.name == '_export_position_jsons')
+        nodes = [*ast.parse('from __future__ import annotations').body, node]
+        env = {'__name__': 'server.pipeline.tasks', '__package__': 'server.pipeline'}
+        exec(compile(ast.Module(nodes, []), str(source), 'exec'), env)
+        storage = types.ModuleType('server.storage.r2')
+        storage.upload_to_r2 = lambda *args: None
+
+        start = 1810
+        total = start + 3
+        players = [{} for _ in range(total)]
+        players[start] = players[start + 2] = {1: {'bbox': [20, 30, 24, 36]}}
+        boxes = {start: [45, 50, 3, 8], start + 2: [39, 50, 3, 8]}
+        with patch.dict(sys.modules, {'server.storage.r2': storage}), tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            env['_export_position_jsons'](
+                'test', {'players': players, 'ball': []}, boxes, [], {}, 10, total, output,
+                target_positions={}, approximate_from_tracks=True)
+            payload = json.loads((output / 'minimap_positions.json').read_text())
+
+        self.assertEqual(payload['sample_indices'][-2:], [start, start + 2])
+        self.assertEqual(payload['approximate_samples'][-2:], [True, True])
+        for frame in payload['frames'][-2:]:
+            self.assertEqual([dot['id'] for dot in frame if dot.get('tr')], [-1])
+        self.assertGreater(payload['tracking_only_movement']['-1']['grid_travel_pct'], 0)
+        self.assertNotIn('approximate_running', payload)
 
 
 if __name__=='__main__': unittest.main()

@@ -54,9 +54,9 @@ const numberOrNull = (value) => {
     return isNaN(n) ? null : n;
 };
 
-const formatMetric = (value, suffix = '', decimals = 1) => {
+const formatMetric = (value, suffix = '', decimals = 1, unavailable = '-') => {
     const n = numberOrNull(value);
-    if (n === null) return '-';
+    if (n === null) return unavailable;
     return n.toFixed(decimals) + suffix;
 };
 
@@ -138,20 +138,21 @@ export default function DataAnalysisPanel({ playerSummary }) {
         ...(neutral > 0 ? [{ name: t('dashboard.analytics.neutral'), value: neutral, fill: '#94a3b8' }] : []),
     ].filter((item) => item.value > 0);
 
+    const cannotMeasure = language === 'zh' ? '无法测量' : 'Unavailable';
     const speedData = [
-        { name: language === 'zh' ? '平均速度' : 'Avg', value: numberOrNull(overall.avg_speed_kmh) ?? 0, fill: '#60a5fa' },
-        { name: language === 'zh' ? '最高速度' : 'Max', value: numberOrNull(overall.max_speed_kmh) ?? 0, fill: '#f59e0b' },
-    ];
+        { name: language === 'zh' ? '平均速度' : 'Avg', value: numberOrNull(overall.avg_speed_kmh), fill: '#60a5fa' },
+        { name: language === 'zh' ? '最高速度' : 'Max', value: numberOrNull(overall.max_speed_kmh), fill: '#f59e0b' },
+    ].filter((item) => item.value !== null);
 
     const periodData = segments.map((seg, i) => ({
         name: (seg.segment_type || `${language === 'zh' ? '片段' : 'Seg'} ${i + 1}`).replace('_', ' '),
-        distance: numberOrNull(seg.total_distance_m) ?? 0,
+        distance: numberOrNull(seg.total_distance_m),
         avg: numberOrNull(seg.avg_speed_kmh),
         max: numberOrNull(seg.max_speed_kmh),
     }));
     const isSprintsBlocked = overall.sprint_count === null || overall.analytics_contract?.sprints_count === 'EXPLICITLY_UNAVAILABLE';
     const isDistanceBlocked = overall.total_distance_m === null || overall.analytics_contract?.total_distance_m === 'EXPLICITLY_UNAVAILABLE';
-    const speedFlag = overall.speed_reliability === 'suspect' || Number(overall.max_speed_kmh) >= 37.5;
+    const speedFlag = numberOrNull(overall.max_speed_kmh) !== null && (overall.speed_reliability === 'suspect' || Number(overall.max_speed_kmh) >= 37.5);
     const speedSub = overall.max_speed_kmh === null && overall.max_speed_unavailable_reason
         ? (language === 'zh' ? '已屏蔽' : 'Disabled')
         : (speedFlag ? (language === 'zh' ? '待校验' : 'Verify') : null);
@@ -219,9 +220,9 @@ export default function DataAnalysisPanel({ playerSummary }) {
                 </div>
             )}
             <div className="stat-grid">
-                <StatRow icon={<HiBolt />} label={t('dashboard.analytics.maxSpeed')} value={formatMetric(overall.max_speed_kmh, ' km/h')} sub={speedSub} />
-                <StatRow icon={<HiArrowTrendingUp />} label={t('dashboard.analytics.avgSpeed')} value={formatMetric(overall.avg_speed_kmh, ' km/h')} />
-                <StatRow icon={<HiArrowsUpDown />} label={t('dashboard.analytics.distance')} value={isDistanceBlocked ? '-' : formatMetric(overall.total_distance_m, ' m', 0)} sub={distanceSub} />
+                <StatRow icon={<HiBolt />} label={t('dashboard.analytics.maxSpeed')} value={formatMetric(overall.max_speed_kmh, ' km/h', 1, cannotMeasure)} sub={speedSub} />
+                <StatRow icon={<HiArrowTrendingUp />} label={t('dashboard.analytics.avgSpeed')} value={formatMetric(overall.avg_speed_kmh, ' km/h', 1, cannotMeasure)} />
+                <StatRow icon={<HiArrowsUpDown />} label={t('dashboard.analytics.distance')} value={isDistanceBlocked ? cannotMeasure : formatMetric(overall.total_distance_m, ' m', 0, cannotMeasure)} sub={distanceSub} />
                 <StatRow icon={<HiGlobeAlt />} label={t('dashboard.analytics.possessionSec')} value={formatMetric(overall.possession_seconds, ' s')} />
                 <StatRow icon={<HiArrowPath />} label={t('dashboard.analytics.switches')} value={overall.possession_switches ?? '-'} />
                 <StatRow icon={<HiForward />} label={t('dashboard.analytics.sprints')} value={isSprintsBlocked ? '-' : (overall.sprint_count ?? overall.speed_telemetry?.sprint_count ?? '-')} sub={sprintsSub} />
@@ -253,20 +254,22 @@ export default function DataAnalysisPanel({ playerSummary }) {
             )}
 
             <h4 className="drawer__subhead">{t('dashboard.analytics.speedKmh')}</h4>
-            <div className="chart-wrap" style={{ height: 140 }}>
-                <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={speedData} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
-                        <XAxis dataKey="name" stroke="#94a3b8" fontSize={12} />
-                        <YAxis stroke="#94a3b8" fontSize={11} />
-                        <Tooltip content={(props) => <ChartTooltip {...props} suffix=" km/h" />} cursor={{ fill: 'rgba(255,255,255,0.04)' }} />
-                        <Bar dataKey="value" radius={[6, 6, 0, 0]}>
-                            {speedData.map((entry) => (
-                                <Cell key={entry.name} fill={entry.fill} />
-                            ))}
-                        </Bar>
-                    </BarChart>
-                </ResponsiveContainer>
-            </div>
+            {speedData.length ? (
+                <div className="chart-wrap" style={{ height: 140 }}>
+                    <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={speedData} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
+                            <XAxis dataKey="name" stroke="#94a3b8" fontSize={12} />
+                            <YAxis stroke="#94a3b8" fontSize={11} />
+                            <Tooltip content={(props) => <ChartTooltip {...props} suffix=" km/h" />} cursor={{ fill: 'rgba(255,255,255,0.04)' }} />
+                            <Bar dataKey="value" radius={[6, 6, 0, 0]}>
+                                {speedData.map((entry) => (
+                                    <Cell key={entry.name} fill={entry.fill} />
+                                ))}
+                            </Bar>
+                        </BarChart>
+                    </ResponsiveContainer>
+                </div>
+            ) : <p className="drawer__note">{cannotMeasure}</p>}
 
             <h4 className="drawer__subhead">{t('dashboard.analytics.teamPossession')}</h4>
             {isPossessionSparse && (
@@ -328,9 +331,9 @@ export default function DataAnalysisPanel({ playerSummary }) {
                             {periodData.map((seg, i) => (
                                 <tr key={i}>
                                     <td>{seg.name}</td>
-                                    <td>{formatMetric(seg.distance, ' m', 0)}</td>
-                                    <td>{formatMetric(seg.avg, ' km/h')}</td>
-                                    <td>{formatMetric(seg.max, ' km/h')}</td>
+                                    <td>{formatMetric(seg.distance, ' m', 0, cannotMeasure)}</td>
+                                    <td>{formatMetric(seg.avg, ' km/h', 1, cannotMeasure)}</td>
+                                    <td>{formatMetric(seg.max, ' km/h', 1, cannotMeasure)}</td>
                                 </tr>
                             ))}
                         </tbody>

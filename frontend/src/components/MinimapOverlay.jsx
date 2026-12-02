@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import PropTypes from 'prop-types';
+import PanoramaCalibration, { panoramaPositions } from './PanoramaCalibration';
 import { HiExclamationTriangle, HiArrowsPointingOut } from 'react-icons/hi2';
 import { authHeaders } from '../services/config';
 import { useLanguage } from '../i18n/LanguageContext';
@@ -14,15 +15,18 @@ import { useLanguage } from '../i18n/LanguageContext';
  */
 const STORAGE_KEY = 'pitchlogic.minimapPos';
 
-export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, expanded = false }) {
+export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, expanded = false, panoramaCalibration, onPanoramaCalibration }) {
     const { lang: language } = useLanguage();
     const canvasRef = useRef(null);
     const wrapperRef = useRef(null);
     const dragRef = useRef(null);
     const [data, setData] = useState(null);
+    const [calibrating, setCalibrating] = useState(false);
 
     // Load JSON once
     useEffect(() => {
+        setData(null);
+        setCalibrating(false);
         if (!dataUrl) return;
         let cancelled = false;
         fetch(dataUrl, { headers: authHeaders() })
@@ -248,21 +252,30 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
 
             // 取前后两帧 + 插值比例
             const { a, b, alpha } = pickInterp(targetFrame);
-            const frameA = data.frames?.[a] || [];
-            const approximate = Boolean(data.approximate_samples?.[a]);
-            const sameProjection = approximate === Boolean(data.approximate_samples?.[b]);
-            const frameB = sameProjection ? data.frames?.[b] || [] : [];
+            const panoramaA = panoramaPositions(data.panorama, a, panoramaCalibration, data.pitch);
+            const panoramaB = panoramaPositions(data.panorama, b, panoramaCalibration, data.pitch);
+            const frameA = panoramaA || data.frames?.[a] || [];
+            const approximate = !panoramaA && Boolean(data.approximate_samples?.[a]);
+            const approximateB = Boolean(data.approximate_samples?.[b]);
+            const sameProjection = panoramaA ? Boolean(panoramaB) : !panoramaB && approximate === approximateB;
+            const trackingOnly = data.tracking_only && approximate;
+            const frameB = sameProjection ? panoramaB || data.frames?.[b] || [] : [];
             const mapB = toMap(frameB);
-            const ballA = data.ball?.[a];
-            const ballB = data.ball?.[b];
+            const ballA = trackingOnly || panoramaA ? null : data.ball?.[a];
+            const ballB = sameProjection && !trackingOnly && !panoramaA ? data.ball?.[b] : null;
             const teamColors = data.team_colors || {};
+            const mode = panoramaA ? 'panorama' : trackingOnly ? 'relative' : approximate ? 'estimated' : 'calibrated';
+            if (canvas.dataset.mode !== mode) canvas.dataset.mode = mode;
 
             ctx.clearRect(0, 0, W, H);
             drawPitch();
-            if (approximate) {
+            if (approximate || panoramaA) {
                 ctx.fillStyle = '#fbbf24';
                 ctx.font = '12px sans-serif';
-                ctx.fillText(language === 'zh' ? '估算站位' : 'Estimated positions', 12, 20);
+                const label = panoramaA ? (language === 'zh' ? '全景估算站位' : 'Panorama positions') : trackingOnly
+                    ? (language === 'zh' ? '画面相对站位' : 'Image-relative positions')
+                    : (language === 'zh' ? '估算站位' : 'Estimated positions');
+                ctx.fillText(label, 12, 20);
             }
 
             // ── Players ─────────────────────────────────────────────────
@@ -328,7 +341,7 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
         };
         raf = requestAnimationFrame(tick);
         return () => cancelAnimationFrame(raf);
-    }, [visible, data, videoRef, language]);
+    }, [visible, data, videoRef, language, panoramaCalibration]);
 
     if (!visible || !dataUrl) return null;
 
@@ -349,6 +362,26 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
                 ref={canvasRef}
                 style={{ display: 'block' }}
             />
+            {data?.panorama && onPanoramaCalibration && <>
+                <button type="button" onMouseDown={event=>event.stopPropagation()} onClick={event=>{
+                    event.stopPropagation();
+                    videoRef?.current?.pause?.();
+                    setCalibrating(true);
+                }}>{language === 'zh' ? '全景标定（试用）' : 'Panorama calibration (beta)'}</button>
+                {calibrating && <PanoramaCalibration panorama={data.panorama} chinese={language === 'zh'}
+                    onClose={()=>setCalibrating(false)} onApply={fit=>{onPanoramaCalibration(fit);setCalibrating(false);}} />}
+            </>}
+            {expanded && Object.keys(data?.tracking_only_movement || {}).length > 0 && (
+                <details style={{ background: '#172139', color: '#e2e8f0', padding: '8px', maxHeight: '145px', overflowY: 'auto' }}>
+                    <summary>{language === 'zh' ? '画面相对移动' : 'Image-relative movement'}</summary>
+                    <small>{language === 'zh' ? '以网格对角线百分比计，包含镜头移动。' : 'Percent of the grid diagonal, including camera movement.'}</small>
+                    {Object.entries(data.tracking_only_movement).sort(([a], [b]) => Number(a) - Number(b)).map(([track, estimate]) => (
+                        <div key={track}>
+                            {track === '-1' ? (language === 'zh' ? '所选球员' : 'Selected player') : (language === 'zh' ? `轨迹 ${track}` : `Track ${track}`)} · {estimate.grid_travel_pct}% · {estimate.included_seconds} s
+                        </div>
+                    ))}
+                </details>
+            )}
             {expanded && Object.keys(data?.approximate_running || {}).length > 0 && (
                 <details style={{ background: '#172139', color: '#e2e8f0', padding: '8px', maxHeight: '145px', overflowY: 'auto' }}>
                     <summary>{language === 'zh' ? '估算跑动数据' : 'Estimated running data'}</summary>
@@ -359,7 +392,7 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
                     ))}
                 </details>
             )}
-            {data && !data.frames?.some(f => f && f.length > 0) && (
+            {data && !data.panorama && !data.frames?.some(f => f && f.length > 0) && (
                 <div style={{
                     position: 'absolute',
                     top: 0,
@@ -407,5 +440,7 @@ MinimapOverlay.propTypes = {
     videoRef: PropTypes.shape({ current: PropTypes.any }),
     visible: PropTypes.bool,
     onExpand: PropTypes.func,
+    panoramaCalibration: PropTypes.object,
+    onPanoramaCalibration: PropTypes.func,
     expanded: PropTypes.bool
 };

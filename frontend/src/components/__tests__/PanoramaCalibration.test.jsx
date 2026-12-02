@@ -1,0 +1,44 @@
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import PanoramaCalibration, { fitPanorama, panoramaPositions } from '../PanoramaCalibration';
+
+const model = {
+    floor: [-480, -270], focal: 700, principal: [480, 270],
+    panoramaSize: [960, 540], image: 'data:image/jpeg;base64,AA==',
+    frames: [[{ id: -1, tr: 1, x: 480, y: 300, t: 0 }], null],
+};
+const pitch = { length: 12000, width: 7000 };
+const marks = [[0,37.66],[0,30.34],[105,30.34],[105,37.66],[52.5,24.85],[52.5,43.15]]
+    .map(([fieldX, fieldY]) => {
+        const x = 120 + fieldX/105*720;
+        const y = 180 + fieldY/68*240;
+        const dx = x - model.principal[0];
+        return [model.focal*Math.atan(dx/model.focal)-model.floor[0],
+            model.focal*(y-model.principal[1])/Math.hypot(dx,model.focal)-model.floor[1]];
+    });
+
+afterEach(cleanup);
+
+describe('Panorama calibration', () => {
+    it('applies six marks and returns null for unmatched frames', () => {
+        const onApply = vi.fn();
+        render(<PanoramaCalibration panorama={model} onApply={onApply} onClose={vi.fn()} chinese />);
+        const image = screen.getByAltText('球场全景');
+        vi.spyOn(image, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 960, height: 540 });
+        const apply = screen.getByText('应用标定');
+        expect(apply.disabled).toBe(true);
+        for (const [clientX, clientY] of marks) fireEvent.click(image, { clientX, clientY });
+        expect(apply.disabled).toBe(false);
+        fireEvent.click(apply);
+        const [fit] = onApply.mock.calls[0];
+        const [target] = panoramaPositions(model, 0, fit, pitch);
+        expect(target.tr).toBe(1);
+        expect(target.x).toBeCloseTo(6000, -1);
+        expect(target.y).toBeCloseTo(3500, -1);
+        expect(panoramaPositions(model, 1, fit, pitch)).toBeNull();
+    });
+
+    it('rejects duplicate points', () => {
+        expect(fitPanorama(model, Array(6).fill([100, 100]))).toBeNull();
+    });
+});

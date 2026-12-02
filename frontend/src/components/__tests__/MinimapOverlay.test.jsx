@@ -64,6 +64,24 @@ describe('MinimapOverlay', () => {
         expect(view.getByText(/12 m/)).toBeInTheDocument();
     });
 
+    it('shows relative movement for the selected player when the pitch is uncalibrated', async () => {
+        mockFetch.mockResolvedValueOnce({
+            json: async () => ({
+                fps: 25,
+                frames: [[{ id: -1, x: 5000, y: 3400, t: 0, tr: 1 }]],
+                sample_stride: 1,
+                sample_indices: [0],
+                approximate_samples: [true],
+                tracking_only: true,
+                tracking_only_movement: { '-1': { grid_travel_pct: 5.2, included_seconds: 3 } },
+            }),
+        });
+        const view = render(<MinimapOverlay dataUrl="minimap.json" videoRef={videoRef} visible expanded />);
+        expect(await view.findByText('画面相对移动')).toBeInTheDocument();
+        expect(view.getByText(/所选球员 · 5.2%/)).toBeInTheDocument();
+        expect(view.queryByText('估算跑动数据')).toBeNull();
+    });
+
     it('returns null if not visible', () => {
         const { container } = render(
             <MinimapOverlay dataUrl="minimap.json" videoRef={videoRef} visible={false} />

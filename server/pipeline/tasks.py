@@ -1651,7 +1651,8 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                 session_id, tracks, tracked_bboxes, team_control,
                 team_assigner.team_colors, fps, total, output_dir,
                 match_periods=_periods_for_export, target_positions=target_positions,
-                approximate_video_path=video_path if os.getenv("FOOTNOVA_APPROX_MINIMAP", "1") == "1" else None,
+                approximate_from_tracks=os.getenv("FOOTNOVA_APPROX_MINIMAP", "1") == "1",
+                panorama_video_path=video_path if os.getenv("FOOTNOVA_PANORAMA_MINIMAP") == "1" else None,
             )
             overlay_url = _export_overlay_json(
                 session_id, tracks, tracked_bboxes, fps, total, output_dir, _vid_w, _vid_h, team_assigner.team_colors
@@ -1838,7 +1839,9 @@ def _summary_for_range(tracks: dict, tracked_bboxes: dict, team_control: list,
                 speeds.append(speed)
             if matched.get("speed_rejected") is not None:
                 rejected_count += 1
-            distances.append(matched.get("distance", 0))
+            distance = matched.get("distance")
+            if isinstance(distance, (int, float, np.number)) and np.isfinite(distance):
+                distances.append(float(distance))
             if matched.get("has_ball"):
                 has_ball_count += 1
 
@@ -1868,21 +1871,21 @@ def _summary_for_range(tracks: dict, tracked_bboxes: dict, team_control: list,
             prev_team = t
 
     k_summary = accum.get_summary()
-    has_valid_kinematics = (k_summary["frames_analyzed"] >= 2 and k_summary["total_distance_m"] > 0)
+    has_valid_kinematics = any(not point.is_gap for point in accum.history[1:])
 
     if has_valid_kinematics:
         dist_val = k_summary["total_distance_m"]
         avg_speed_val = k_summary["fifa_avg_speed_kmh"]
         max_speed_val = k_summary["max_speed_kmh"]
     else:
-        dist_val = float(max(distances) - min(distances)) if distances else 0.0
+        dist_val = max(distances) - min(distances) if len(distances) >= 2 else None
         spd_res = _speed_fields(speeds, rejected_count)
         avg_speed_val = spd_res.get("avg_speed_kmh")
         max_speed_val = spd_res.get("max_speed_kmh")
 
     res = {
         **_speed_fields(speeds, rejected_count),
-        "total_distance_m":     round(dist_val,                  0),
+        "total_distance_m":     round(dist_val, 0) if dist_val is not None else None,
         "possession_seconds":   round(has_ball_count / fps,      1),
         "team1_possession_pct": round(t1 / total_ctrl * 100,     1),
         "team2_possession_pct": round(t2 / total_ctrl * 100,     1),
@@ -1946,7 +1949,9 @@ def _compute_player_summary(tracks: dict, tracked_bboxes: dict,
                     speeds.append(speed)
                 if matched.get("speed_rejected") is not None:
                     rejected_count += 1
-                distances.append(matched.get("distance", 0))
+                distance = matched.get("distance")
+                if isinstance(distance, (int, float, np.number)) and np.isfinite(distance):
+                    distances.append(float(distance))
                 if matched.get("has_ball"):
                     has_ball_count += 1
 
@@ -1977,21 +1982,21 @@ def _compute_player_summary(tracks: dict, tracked_bboxes: dict,
             prev_team = t
 
     k_summary = accum.get_summary()
-    has_valid_kinematics = (k_summary["frames_analyzed"] >= 2 and k_summary["total_distance_m"] > 0)
+    has_valid_kinematics = any(not point.is_gap for point in accum.history[1:])
 
     if has_valid_kinematics:
         dist_val = k_summary["total_distance_m"]
         avg_speed_val = k_summary["fifa_avg_speed_kmh"]
         max_speed_val = k_summary["max_speed_kmh"]
     else:
-        dist_val = float(max(distances) - min(distances)) if distances else 0.0
+        dist_val = max(distances) - min(distances) if len(distances) >= 2 else None
         spd_res = _speed_fields(speeds, rejected_count)
         avg_speed_val = spd_res.get("avg_speed_kmh")
         max_speed_val = spd_res.get("max_speed_kmh")
 
     overall = {
         **_speed_fields(speeds, rejected_count),
-        "total_distance_m":     round(dist_val,                  0),
+        "total_distance_m":     round(dist_val, 0) if dist_val is not None else None,
         "possession_seconds":   round(has_ball_count / fps,      1),
         "team1_possession_pct": round(t1 / total_ctrl * 100,     1),
         "team2_possession_pct": round(t2 / total_ctrl * 100,     1),
@@ -2046,7 +2051,8 @@ def _export_position_jsons(session_id: str, tracks: dict, tracked_bboxes: dict,
                             team_control: list, team_colors: dict, fps: float,
                             total: int, output_dir: Path,
                             match_periods: list | None = None, target_positions=None,
-                            approximate_video_path=None) -> tuple[str | None, str | None]:
+                            approximate_from_tracks=False,
+                            panorama_video_path=None) -> tuple[str | None, str | None]:
     """
     Export two compact JSON files for the frontend canvas overlays:
 
@@ -2226,20 +2232,21 @@ def _export_position_jsons(session_id: str, tracks: dict, tracked_bboxes: dict,
         "positions": tracked_positions,
     }
 
-    if approximate_video_path and 0 < fps and total / fps <= 180 and any(
-        not any(dot["id"] != -1 for dot in frame) for frame in minimap_frames
-    ):
+    if approximate_from_tracks and fps > 0 and not all(minimap_frames):
         try:
-            from .grassroots_preview import analyze as analyze_grassroots
-            from .grassroots_minimap_export import add_approximate_minimap
+            from .grassroots_minimap_export import add_tracking_minimap
 
-            estimates = analyze_grassroots(
-                approximate_video_path, tracked_players=tracks["players"],
-                keypoint_model_path=get_keypoint_model_path(),
-            )
-            add_approximate_minimap(minimap_payload, estimates, tracks["players"])
+            add_tracking_minimap(minimap_payload, tracks["players"], tracked_bboxes)
         except Exception as exc:
             print(f"[WARN] Approximate minimap unavailable (non-fatal): {exc}")
+
+    if panorama_video_path:
+        try:
+            from .field_panorama import add_panorama_samples
+
+            add_panorama_samples(minimap_payload, panorama_video_path, tracks["players"], tracked_bboxes)
+        except Exception as exc:
+            print(f"[WARN] Panorama minimap unavailable (non-fatal): {exc}")
 
     # Write locally first
     mm_local = output_dir / "minimap_positions.json"
