@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import PanoramaCalibration, { fitPanorama, panoramaPositions } from '../PanoramaCalibration';
+import PanoramaCalibration from '../PanoramaCalibration';
+import { fitPanorama, panoramaPositions } from '../panoramaGeometry';
 
 const model = {
     floor: [-480, -270], focal: 700, principal: [480, 270],

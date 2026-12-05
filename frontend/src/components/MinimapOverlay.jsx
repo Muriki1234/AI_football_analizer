@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import PropTypes from 'prop-types';
-import PanoramaCalibration, { panoramaPositions } from './PanoramaCalibration';
+import PanoramaCalibration from './PanoramaCalibration';
+import { panoramaPositions } from './panoramaGeometry';
 import { HiExclamationTriangle, HiArrowsPointingOut } from 'react-icons/hi2';
 import { authHeaders } from '../services/config';
 import { useLanguage } from '../i18n/LanguageContext';
@@ -20,18 +21,18 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
     const canvasRef = useRef(null);
     const wrapperRef = useRef(null);
     const dragRef = useRef(null);
-    const [data, setData] = useState(null);
-    const [calibrating, setCalibrating] = useState(false);
+    const [loaded, setLoaded] = useState(null);
+    const [calibrationUrl, setCalibrationUrl] = useState(null);
+    const data = loaded?.url === dataUrl ? loaded?.data : null;
+    const calibrating = calibrationUrl !== null && calibrationUrl === dataUrl;
 
     // Load JSON once
     useEffect(() => {
-        setData(null);
-        setCalibrating(false);
         if (!dataUrl) return;
         let cancelled = false;
         fetch(dataUrl, { headers: authHeaders() })
             .then((r) => r.json())
-            .then((d) => { if (!cancelled) setData(d); })
+            .then((d) => { if (!cancelled) setLoaded({ url: dataUrl, data: d }); })
             .catch(() => { });
         return () => { cancelled = true; };
     }, [dataUrl]);
@@ -366,10 +367,10 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
                 <button type="button" onMouseDown={event=>event.stopPropagation()} onClick={event=>{
                     event.stopPropagation();
                     videoRef?.current?.pause?.();
-                    setCalibrating(true);
+                    setCalibrationUrl(dataUrl);
                 }}>{language === 'zh' ? '全景标定（试用）' : 'Panorama calibration (beta)'}</button>
                 {calibrating && <PanoramaCalibration panorama={data.panorama} chinese={language === 'zh'}
-                    onClose={()=>setCalibrating(false)} onApply={fit=>{onPanoramaCalibration(fit);setCalibrating(false);}} />}
+                    onClose={()=>setCalibrationUrl(null)} onApply={fit=>{onPanoramaCalibration(fit);setCalibrationUrl(null);}} />}
             </>}
             {expanded && Object.keys(data?.tracking_only_movement || {}).length > 0 && (
                 <details style={{ background: '#172139', color: '#e2e8f0', padding: '8px', maxHeight: '145px', overflowY: 'auto' }}>
