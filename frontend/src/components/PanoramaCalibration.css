@@ -1,0 +1,74 @@
+.panorama-dialog {
+    width: min(calc(100% - 24px), 1080px);
+    max-height: 90dvh;
+    margin: auto;
+    padding: clamp(14px, 3vw, 24px);
+    overflow: auto;
+    color: var(--color-text-primary);
+    background: var(--color-bg-card);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    box-shadow: 0 20px 64px #0008;
+}
+
+.panorama-dialog::backdrop {
+    background: #0a0e17cc;
+}
+
+.panorama-dialog__hint, .panorama-dialog__guide {
+    color: var(--color-text-secondary);
+    font-size: 0.875rem;
+}
+
+.panorama-dialog__guide {
+    margin: 12px 0;
+    border-spacing: 4px 2px;
+    text-align: center;
+}
+
+.panorama-dialog__guide caption {
+    text-align: left;
+}
+
+.panorama-dialog__guide th {
+    padding: 0 6px;
+}
+
+.panorama-dialog__number {
+    display: inline-grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--color-bg-elevated);
+}
+
+.panorama-dialog__number[data-current="true"] {
+    background: var(--color-accent);
+    color: #0a0e17;
+    font-weight: 700;
+}
+
+.panorama-dialog__step {
+    margin: 12px 0 8px;
+    font-weight: 600;
+}
+
+.panorama-dialog__error {
+    margin-top: 12px;
+    color: var(--color-warning);
+}
+
+.panorama-dialog__actions {
+    position: sticky;
+    bottom: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 12px 0 2px;
+    background: var(--color-bg-card);
+}
+
+.panorama-dialog__apply {
+    margin-inline-start: auto;
+}

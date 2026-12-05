@@ -368,31 +368,44 @@ export default function MultiSegmentConfig() {
         const zh = lang === 'zh';
         return (
             <div className="page-container config-page">
-                <StepNav />
-                <section style={{ padding: 24 }}>
+                <div className="bg-grid" />
+                <div className="config-calibration__back">
                     <button type="button" className="btn btn-ghost" onClick={() => navigate(
                         `/trim?sessionId=${encodeURIComponent(sessionId)}`,
                         { state: { sessionId, videoId: sessionId } },
-                    )}>{t('common.back')}</button>
+                    )}><HiArrowLeft /> {t('config.backToPeriods')}</button>
+                </div>
+                <StepNav />
+                <header className="config-page__header config-calibration__header">
                     <h1>{zh ? '球场标定' : 'Pitch calibration'}</h1>
                     <p>{zh ? '先标定球场，再选球员。看不清地标时可以跳过。'
                         : 'Calibrate the pitch before picking a player. Skip if the landmarks are unclear.'}</p>
+                </header>
+                <section className="config-calibration__card">
                     {step?.status === 'loading' ? (
-                        <p role="status">{zh ? '正在拼接球场全景…' : 'Preparing the pitch panorama…'}</p>
+                        <div className="config-calibration__loading" role="status">
+                            <span className="config-loading-spinner" aria-hidden="true" />
+                            <div>
+                                <p>{zh ? '正在拼接球场全景…' : 'Preparing the pitch panorama…'}</p>
+                                <p>{zh ? '正在处理比赛画面，完成后会打开标点窗口。'
+                                    : 'Processing the match footage. The marking window will open when ready.'}</p>
+                            </div>
+                        </div>
                     ) : (
                         <button type="button" className="btn btn-primary" onClick={generatePanorama}>
-                            {zh ? '生成球场全景' : 'Prepare pitch panorama'}
+                            {step?.status === 'unavailable' ? (zh ? '重试生成全景' : 'Retry panorama')
+                                : (zh ? '生成球场全景' : 'Prepare pitch panorama')}
                         </button>
                     )}
                     {step?.status === 'unavailable' && (
                         <p role="status">{zh ? '暂时无法生成全景。可以继续选择球员。'
                             : 'The panorama is unavailable. You can continue to player selection.'}</p>
                     )}
-                    <button type="button" className="btn btn-ghost" onClick={() => finishCalibration()}>
+                    <button type="button" className="btn btn-secondary" onClick={() => finishCalibration()}>
                         {zh ? '跳过，选择球员' : 'Skip and pick a player'}
                     </button>
                     {step?.status === 'marking' && (
-                        <PanoramaCalibration panorama={step.result.preview} chinese={zh}
+                        <PanoramaCalibration panorama={step.result.preview} chinese={zh} continueToPlayers
                             onApply={finishCalibration} onClose={() => setCalibrationStep(null)} />
                     )}
                 </section>

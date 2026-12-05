@@ -28,6 +28,49 @@
     color: var(--color-text-secondary);
 }
 
+.config-calibration__back {
+    align-self: flex-start;
+    padding: 16px 24px;
+}
+
+.config-calibration__header {
+    padding-inline: 16px;
+}
+
+.config-calibration__card {
+    width: min(calc(100% - 32px), 720px);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 16px;
+    padding: clamp(16px, 4vw, 28px);
+    background: var(--color-bg-card);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+}
+
+.config-calibration__loading {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex: 1 1 280px;
+}
+
+.config-calibration__loading .config-loading-spinner {
+    flex-shrink: 0;
+}
+
+.config-calibration__loading p + p {
+    color: var(--color-text-secondary);
+    font-size: 0.875rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .config-calibration__loading .config-loading-spinner {
+        animation: none;
+    }
+}
+
 /* Split View Layout */
 .config-split-view {
     display: flex;

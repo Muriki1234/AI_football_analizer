@@ -23,10 +23,11 @@ afterEach(cleanup);
 describe('Panorama calibration', () => {
     it('applies six marks and returns null for unmatched frames', () => {
         const onApply = vi.fn();
-        render(<PanoramaCalibration panorama={model} onApply={onApply} onClose={vi.fn()} chinese />);
+        render(<PanoramaCalibration panorama={model} onApply={onApply} onClose={vi.fn()} chinese continueToPlayers />);
         const image = screen.getByAltText('球场全景');
         vi.spyOn(image, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 960, height: 540 });
-        const apply = screen.getByText('应用标定');
+        expect(screen.getByRole('status').textContent).toContain('画面左边球门 · 靠近镜头');
+        const apply = screen.getByRole('button', { name: '应用标定并选择球员' });
         expect(apply.disabled).toBe(true);
         for (const [clientX, clientY] of marks) fireEvent.click(image, { clientX, clientY });
         expect(apply.disabled).toBe(false);
@@ -41,5 +42,19 @@ describe('Panorama calibration', () => {
 
     it('rejects duplicate points', () => {
         expect(fitPanorama(model, Array(6).fill([100, 100]))).toBeNull();
+    });
+
+    it('lets the user restart after invalid marks', () => {
+        render(<PanoramaCalibration panorama={model} onApply={vi.fn()} onClose={vi.fn()} chinese />);
+        const image = screen.getByAltText('球场全景');
+        vi.spyOn(image, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 960, height: 540 });
+        for (const mark of marks) {
+            fireEvent.click(image, { clientX: mark[0], clientY: 100 });
+        }
+        expect(screen.getByRole('alert').textContent).toContain('六个点没能对齐球场');
+        expect(screen.getByRole('button', { name: '应用标定' }).disabled).toBe(true);
+        fireEvent.click(screen.getByRole('button', { name: '重新标记' }));
+        expect(screen.queryByRole('alert')).toBeNull();
+        expect(screen.getByRole('status').textContent).toContain('1 / 6');
     });
 });

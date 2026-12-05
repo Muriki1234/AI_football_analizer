@@ -85,3 +85,15 @@ it('allows player selection if the panorama is unavailable', async () => {
     await screen.findByAltText('Segment 1 frame');
     expect(analyzeFrame).toHaveBeenCalled();
 });
+
+it('shows active stitching feedback and lets the user skip an unfinished request', async () => {
+    let finish;
+    preparePanorama.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    renderConfig();
+    fireEvent.click(screen.getByText('生成球场全景'));
+    expect(screen.getByRole('status').textContent).toContain('正在拼接球场全景');
+    fireEvent.click(screen.getByRole('button', { name: '跳过，选择球员' }));
+    finish({ preview: {} });
+    await screen.findByAltText('Segment 1 frame');
+    expect(screen.queryByText('Apply')).toBeNull();
+});
