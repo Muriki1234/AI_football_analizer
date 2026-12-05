@@ -16,7 +16,7 @@ import { useLanguage } from '../i18n/LanguageContext';
  */
 const STORAGE_KEY = 'pitchlogic.minimapPos';
 
-export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, expanded = false, panoramaCalibration, onPanoramaCalibration }) {
+export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, expanded = false, panoramaCalibration: calibrationOverride, onPanoramaCalibration }) {
     const { lang: language } = useLanguage();
     const canvasRef = useRef(null);
     const wrapperRef = useRef(null);
@@ -24,6 +24,7 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
     const [loaded, setLoaded] = useState(null);
     const [calibrationUrl, setCalibrationUrl] = useState(null);
     const data = loaded?.url === dataUrl ? loaded?.data : null;
+    const panoramaCalibration = calibrationOverride ?? data?.panorama?.calibration;
     const calibrating = calibrationUrl !== null && calibrationUrl === dataUrl;
 
     // Load JSON once
@@ -363,7 +364,7 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
                 ref={canvasRef}
                 style={{ display: 'block' }}
             />
-            {data?.panorama && onPanoramaCalibration && <>
+            {data?.panorama?.image && onPanoramaCalibration && <>
                 <button type="button" onMouseDown={event=>event.stopPropagation()} onClick={event=>{
                     event.stopPropagation();
                     videoRef?.current?.pause?.();

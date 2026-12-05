@@ -1,5 +1,6 @@
 """Build a fixed-camera field panorama without demo media or host-specific paths."""
 
+import base64
 from itertools import combinations
 
 import cv2 as cv
@@ -181,28 +182,96 @@ def build_field_panorama(frames, tracks):
     }, key_frames, fixed)
 
 
-def add_panorama_samples(payload, video_path, players, tracked_bboxes):
-    """Attach optional panorama positions without changing canonical statistics."""
-    import base64
+def _read_keyframes(reader, indices):
+    frames = {}
+    for index in indices:
+        reader.set(cv.CAP_PROP_POS_FRAMES, index)
+        ok, frame = reader.read()
+        if ok:
+            frames[index] = frame
+    return frames
 
+
+def _display_panorama(panorama):
+    ok, jpeg = cv.imencode(".jpg", panorama.image, [cv.IMWRITE_JPEG_QUALITY, 86])
+    if not ok:
+        raise ValueError("Could not encode panorama preview")
+    return {
+        **panorama.metadata,
+        "image": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii"),
+    }
+
+
+def prepare_field_panorama(video_path, periods):
+    """Prepare a display and a compact reference usable by another worker."""
+    reader = cv.VideoCapture(str(video_path))
+    try:
+        total = int(reader.get(cv.CAP_PROP_FRAME_COUNT))
+        fps = reader.get(cv.CAP_PROP_FPS)
+        ranges = [(0, total)]
+        if isinstance(periods, list) and 0 < len(periods) <= 12:
+            ranges = [(max(0, round(start * fps)), min(total, round(end * fps)))
+                      for start, end in periods]
+        ranges = [(start, end) for start, end in ranges if start < end]
+        lengths = np.cumsum([end - start for start, end in ranges])
+        if not len(lengths) or lengths[-1] < 3:
+            raise ValueError("Not enough match frames for panorama")
+        indices = []
+        for offset in np.linspace(0, lengths[-1] - 1, min(15, lengths[-1]), dtype=int):
+            part = int(np.searchsorted(lengths, offset, side="right"))
+            indices.append(ranges[part][0] + int(offset - (lengths[part - 1] if part else 0)))
+        panorama = build_field_panorama(_read_keyframes(reader, sorted(set(indices))), {})
+        return {
+            "preview": _display_panorama(panorama),
+            "reference": {
+                "total": total,
+                "transforms": {str(index): matrix.tolist() for index, matrix in panorama.transforms.items()},
+            },
+        }
+    finally:
+        reader.release()
+
+
+def _prepared_reference(reader, prepared, players):
+    total = int(reader.get(cv.CAP_PROP_FRAME_COUNT))
+    reference = prepared["reference"]
+    matrices = {int(key): np.asarray(value, dtype=float) for key, value in reference["transforms"].items()}
+    if (reference["total"] != total or not 3 <= len(matrices) <= 15
+            or any(not 0 <= key < total or matrix.shape != (3, 3)
+                   or not np.isfinite(matrix).all() or np.max(np.abs(matrix)) > 1e6
+                   or abs(np.linalg.det(matrix)) < 1e-12 for key, matrix in matrices.items())):
+        raise ValueError("Invalid panorama reference")
+    fit = prepared["fit"]
+    for name in ("forward", "inverse"):
+        matrix = np.asarray(fit[name], dtype=float)
+        if matrix.shape != (9,) or not np.isfinite(matrix).all() or np.max(np.abs(matrix)) > 1e6:
+            raise ValueError("Invalid panorama calibration")
+    frames = _read_keyframes(reader, sorted(matrices))
+    if len(frames) != len(matrices):
+        raise ValueError("Could not recover the panorama keyframes")
+    descriptions = {index: describe_frame(frame, players[index] if index < len(players) else {})
+                    for index, frame in frames.items()}
+    return FieldPanorama(None, {}, descriptions, matrices), fit
+
+
+def add_panorama_samples(payload, video_path, players, tracked_bboxes, prepared=None):
+    """Attach optional panorama positions without changing canonical statistics."""
     indices = payload["sample_indices"]
     if len(indices) < 3:
         return
     reader = cv.VideoCapture(str(video_path))
+    display = {}
+    fit = None
     try:
         if not reader.isOpened():
             return
-        keys = [indices[i] for i in np.linspace(0, len(indices) - 1, min(15, len(indices)), dtype=int)]
-        frames = {}
-        for index in keys:
-            reader.set(cv.CAP_PROP_POS_FRAMES, index)
-            ok, frame = reader.read()
-            if ok:
-                frames[index] = frame
-        panorama = build_field_panorama(frames, {i: players[i] for i in frames if i < len(players)})
-        ok, jpeg = cv.imencode(".jpg", panorama.image, [cv.IMWRITE_JPEG_QUALITY, 86])
-        if not ok:
-            return
+        if prepared:
+            panorama, fit = _prepared_reference(reader, prepared, players)
+        else:
+            keys = [indices[i] for i in np.linspace(0, len(indices) - 1, min(15, len(indices)), dtype=int)]
+            frames = _read_keyframes(reader, keys)
+            panorama = build_field_panorama(frames, {i: players[i] for i in frames if i < len(players)})
+            display = _display_panorama(panorama)
 
         reader.set(cv.CAP_PROP_POS_FRAMES, 0)
         previous_index = -1
@@ -249,7 +318,7 @@ def add_panorama_samples(payload, video_path, players, tracked_bboxes):
 
     if any(registered):
         payload["panorama"] = {
-            **panorama.metadata,
-            "image": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii"),
+            **display,
             "frames": registered,
+            **({"calibration": fit} if fit else {}),
         }

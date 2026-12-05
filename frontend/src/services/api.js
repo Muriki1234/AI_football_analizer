@@ -43,7 +43,7 @@ const pollJobResult = async (jobId, statusToken, maxWaitMs = 120000) => {
         if (data.status === 'FAILED') throw new Error(data.error || 'RunPod job failed');
         // IN_QUEUE / IN_PROGRESS → keep polling
     }
-    throw new Error('Detection timed out after 2 minutes');
+    throw new Error('Analysis job timed out');
 };
 
 // Bucket `videos` 现在是 private —— 不能再用 getPublicUrl()。
@@ -352,7 +352,18 @@ export const saveTacticalDrawings = async (sessionId, tacticalDrawings) => {
 };
 
 
-export const startTrackingMulti = async (sessionId, segments, matchPeriodsFrames = null, clientFps = null) => {
+export const preparePanorama = async (sessionId, periods) => {
+    const response = await authFetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: { action: 'prepare_panorama', session_id: sessionId, periods } }),
+    });
+    const job = await response.json();
+    if (!response.ok || !job.id) throw new Error(job.error || 'Could not prepare the panorama');
+    return pollJobResult(job.id, job.status_token, 12 * 60 * 1000);
+};
+
+export const startTrackingMulti = async (sessionId, segments, matchPeriodsFrames = null, clientFps = null, preparedPanorama = null) => {
     const session = await getSession(sessionId);
 
     // matchPeriodsFrames: [{startFrame, endFrame}, ...] — sent to backend so
@@ -363,6 +374,7 @@ export const startTrackingMulti = async (sessionId, segments, matchPeriodsFrames
         video_url: session.video_url,
         segments,
         client_fps: clientFps,
+        ...(preparedPanorama ? { prepared_panorama: preparedPanorama } : {}),
     };
     if (matchPeriodsFrames && matchPeriodsFrames.length > 0) {
         input.match_periods = matchPeriodsFrames.map((p) => [

@@ -654,6 +654,15 @@ def _parse_segments(payload: dict, total_frames_hint: int = 1500,
     }]
 
 
+def _action_prepare_panorama(session_id: str, s: dict, payload: dict, sm: SessionManager) -> dict:
+    from .pipeline.field_panorama import prepare_field_panorama
+
+    try:
+        return prepare_field_panorama(s["video_path"], payload.get("periods"))
+    except (TypeError, ValueError, OverflowError):
+        return {"unavailable": True}
+
+
 def _action_track(session_id: str, s: dict, payload: dict, sm: SessionManager) -> dict:
     """
     SAMURAI tracking (multi-segment, parallel) + global analysis (concurrent
@@ -762,6 +771,7 @@ def _action_track(session_id: str, s: dict, payload: dict, sm: SessionManager) -
                      match_periods_frames=[list(p) for p in match_periods])
 
     s_merged = sm.get_session(session_id) or s_merged
+    s_merged["_prepared_panorama"] = payload.get("prepared_panorama")
 
     # ── Execute SAMURAI and Global Analysis via Concurrency Scheduler ──
     # Safely overlaps SAMURAI with streaming YOLO detection if VRAM >= 6.0 GB,
@@ -833,6 +843,7 @@ def _action_diagnose_motion(session_id: str, s: dict, payload: dict, sm: Session
     return pipeline_tasks.repair_samurai_motion(session_id, s, sm, diagnostics_only=True)
 
 ACTIONS = {
+    "prepare_panorama": _action_prepare_panorama,
     "detect_frame": _action_detect_frame,
     "repair_motion": _action_repair_motion,
     "diagnose_motion": _action_diagnose_motion,
@@ -951,7 +962,7 @@ def handler(event: dict[str, Any]) -> dict[str, Any]:
 
 # 打印版本 + worker mode：方便从 RunPod 日志确认部署的是哪个 commit。
 # 每次 git push 都会改这个常量 → 看到老值就知道 image 没 rebuild。
-HANDLER_VERSION = "v91-samurai-motion"
+HANDLER_VERSION = "v92-panorama-before-selection"
 
 # Print worker mode on import so RunPod logs make it obvious which pool we're on.
 print(f"[HANDLER] WORKER_MODE={WORKER_MODE} version={HANDLER_VERSION} "

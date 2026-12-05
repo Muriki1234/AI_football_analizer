@@ -74,4 +74,3 @@ export function panoramaPositions(panorama, index, calibration, pitch) {
     });
     return positions.length ? positions : null;
 }
-

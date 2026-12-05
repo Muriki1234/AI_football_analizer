@@ -476,7 +476,7 @@ export default function Dashboard() {
                         period_idx: seg.period_idx ?? 0,
                         img_dims: seg.img_dims,
                     }));
-                    await startTrackingMulti(sessionId, segments, matchPeriodsFrames, location.state?.clientFps);
+                    await startTrackingMulti(sessionId, segments, matchPeriodsFrames, location.state?.clientFps, location.state?.preparedPanorama);
                     toast.success(t('dashboard.trackingParallelSuccess', { count: segments.length }));
                 } else if (selectedBbox && Array.isArray(selectedBbox) && selectedBbox.length === 4) {
                     const [x1, y1, x2, y2] = selectedBbox;
@@ -598,7 +598,7 @@ export default function Dashboard() {
     };
 
     const minimapDataUrl = resolveTelemetryUrl(session?.minimap_data_url, 'minimap_positions.json');
-    const panoramaCalibration = panoramaFit?.url === minimapDataUrl ? panoramaFit.fit : null;
+    const panoramaCalibration = panoramaFit?.url === minimapDataUrl ? panoramaFit.fit : undefined;
     const applyPanoramaCalibration = fit => setPanoramaFit({ url: minimapDataUrl, fit });
     const overlayDataUrl = resolveTelemetryUrl(session?.overlay_data_url, 'overlay_bboxes.json');
     const heatmapDataUrl = resolveTelemetryUrl(session?.heatmap_data_url, 'heatmap_positions.json');

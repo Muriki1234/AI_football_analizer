@@ -3,7 +3,8 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import toast from 'react-hot-toast';
 import { HiArrowLeft, HiArrowRight, HiArrowPath, HiCheckCircle } from 'react-icons/hi2';
-import { analyzeFrame, getSession } from '../services/api';
+import { analyzeFrame, getSession, preparePanorama } from '../services/api';
+import PanoramaCalibration from '../components/PanoramaCalibration';
 import StepNav from '../components/StepNav';
 import { useLanguage } from '../i18n/LanguageContext';
 import './Configuration.css';
@@ -81,6 +82,32 @@ export default function MultiSegmentConfig() {
     const [segments, setSegments] = useState([]);
     const [activeIdx, setActiveIdx] = useState(0);
     const [starting, setStarting] = useState(false);
+    const [calibrationStep, setCalibrationStep] = useState(null);
+    const calibrationRequest = useRef(0);
+    const step = calibrationStep?.sessionId === sessionId ? calibrationStep : null;
+    const selectingPlayers = step?.status === 'done';
+
+    async function generatePanorama() {
+        const request = ++calibrationRequest.current;
+        setCalibrationStep({ sessionId, status: 'loading' });
+        const periods = matchPeriodsFromNav || (await getSession(sessionId).catch(() => null))?.match_periods_sec;
+        try {
+            const result = await preparePanorama(sessionId, periods?.map(({ start, end }) => [start, end]));
+            if (request !== calibrationRequest.current) return;
+            setCalibrationStep({ sessionId, status: result?.preview ? 'marking' : 'unavailable', result });
+        } catch {
+            if (request === calibrationRequest.current) setCalibrationStep({ sessionId, status: 'unavailable' });
+        }
+    }
+
+    function finishCalibration(fit) {
+        ++calibrationRequest.current;
+        setCalibrationStep({
+            sessionId, status: 'done',
+            prepared: fit ? { fit, reference: step.result.reference } : null,
+        });
+    }
+
     const detectedSegs = useRef(new Set());
     const nudgeTimeout = useRef(null);
 
@@ -172,7 +199,7 @@ export default function MultiSegmentConfig() {
     // Concurrency pool with up to 4 parallel detections.
     // Prioritizes the active segment, then fills remaining slots in order.
     useEffect(() => {
-        if (segments.length === 0) return;
+        if (!selectingPlayers || segments.length === 0) return;
         
         const MAX_CONCURRENT_DETECTIONS = 4;
         const currentlyDetecting = segments.filter(s => s.detecting).length;
@@ -250,7 +277,7 @@ export default function MultiSegmentConfig() {
                     ));
                 });
         });
-    }, [segments, activeIdx, sessionId]);
+    }, [selectingPlayers, segments, activeIdx, sessionId]);
 
     /**
      * Shift one segment's keyframe by ±N frames. Useful when the auto-split
@@ -317,6 +344,7 @@ export default function MultiSegmentConfig() {
                 multiSegments: payload,
                 matchPeriodsFrames: periodsFrames,
                 clientFps: s_nav.video_fps || 25,
+                preparedPanorama: step?.prepared,
             },
         });
     };
@@ -332,6 +360,42 @@ export default function MultiSegmentConfig() {
                 <button className="btn btn-primary" onClick={() => navigate('/upload')}>
                     {t('common.back')}
                 </button>
+            </div>
+        );
+    }
+
+    if (!selectingPlayers) {
+        const zh = lang === 'zh';
+        return (
+            <div className="page-container config-page">
+                <StepNav />
+                <section style={{ padding: 24 }}>
+                    <button type="button" className="btn btn-ghost" onClick={() => navigate(
+                        `/trim?sessionId=${encodeURIComponent(sessionId)}`,
+                        { state: { sessionId, videoId: sessionId } },
+                    )}>{t('common.back')}</button>
+                    <h1>{zh ? '球场标定' : 'Pitch calibration'}</h1>
+                    <p>{zh ? '先标定球场，再选球员。看不清地标时可以跳过。'
+                        : 'Calibrate the pitch before picking a player. Skip if the landmarks are unclear.'}</p>
+                    {step?.status === 'loading' ? (
+                        <p role="status">{zh ? '正在拼接球场全景…' : 'Preparing the pitch panorama…'}</p>
+                    ) : (
+                        <button type="button" className="btn btn-primary" onClick={generatePanorama}>
+                            {zh ? '生成球场全景' : 'Prepare pitch panorama'}
+                        </button>
+                    )}
+                    {step?.status === 'unavailable' && (
+                        <p role="status">{zh ? '暂时无法生成全景。可以继续选择球员。'
+                            : 'The panorama is unavailable. You can continue to player selection.'}</p>
+                    )}
+                    <button type="button" className="btn btn-ghost" onClick={() => finishCalibration()}>
+                        {zh ? '跳过，选择球员' : 'Skip and pick a player'}
+                    </button>
+                    {step?.status === 'marking' && (
+                        <PanoramaCalibration panorama={step.result.preview} chinese={zh}
+                            onApply={finishCalibration} onClose={() => setCalibrationStep(null)} />
+                    )}
+                </section>
             </div>
         );
     }
