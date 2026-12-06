@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import PropTypes from 'prop-types';
 import PanoramaCalibration from './PanoramaCalibration';
 import { panoramaPositions } from './panoramaGeometry';
+import { numberPitchFrames } from './minimapRoster';
 import { HiExclamationTriangle, HiArrowsPointingOut } from 'react-icons/hi2';
 import { authHeaders } from '../services/config';
 import { useLanguage } from '../i18n/LanguageContext';
@@ -25,6 +26,15 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
     const [calibrationUrl, setCalibrationUrl] = useState(null);
     const data = loaded?.url === dataUrl ? loaded?.data : null;
     const panoramaCalibration = calibrationOverride ?? data?.panorama?.calibration;
+    const pitchFrames = useMemo(() => {
+        if (!panoramaCalibration || !data?.panorama?.frames || !data.sample_indices || !data.fps) return null;
+        const frames = data.panorama.frames.map((_, index) =>
+            panoramaPositions(data.panorama, index, panoramaCalibration, data.pitch, true),
+        );
+        if (!panoramaCalibration.touchlines || !Array.isArray(data.panorama.roster_candidates)) return frames;
+        return numberPitchFrames(frames, data.sample_indices, data.fps, data.pitch,
+            new Set(data.panorama.roster_candidates));
+    }, [data, panoramaCalibration]);
     const calibrating = calibrationUrl !== null && calibrationUrl === dataUrl;
 
     // Load JSON once
@@ -254,8 +264,8 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
 
             // 取前后两帧 + 插值比例
             const { a, b, alpha } = pickInterp(targetFrame);
-            const panoramaA = panoramaPositions(data.panorama, a, panoramaCalibration, data.pitch);
-            const panoramaB = panoramaPositions(data.panorama, b, panoramaCalibration, data.pitch);
+            const panoramaA = pitchFrames?.[a];
+            const panoramaB = pitchFrames?.[b];
             const frameA = panoramaA || data.frames?.[a] || [];
             const approximate = !panoramaA && Boolean(data.approximate_samples?.[a]);
             const approximateB = Boolean(data.approximate_samples?.[b]);
@@ -302,6 +312,14 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
                 ctx.beginPath();
                 ctx.arc(px, py, 3.2, 0, Math.PI * 2);
                 ctx.fill();
+                if (pa.number) {
+                    ctx.font = 'bold 10px sans-serif';
+                    ctx.strokeStyle = '#111827';
+                    ctx.lineWidth = 2.5;
+                    ctx.strokeText(String(pa.number), px + 4, py - 3);
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillText(String(pa.number), px + 4, py - 3);
+                }
             }
 
             // Tracked player + 紫色追踪环
@@ -343,7 +361,7 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
         };
         raf = requestAnimationFrame(tick);
         return () => cancelAnimationFrame(raf);
-    }, [visible, data, videoRef, language, panoramaCalibration]);
+    }, [visible, data, videoRef, language, pitchFrames]);
 
     if (!visible || !dataUrl) return null;
 

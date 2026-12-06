@@ -246,6 +246,14 @@ def _prepared_reference(reader, prepared, players):
         matrix = np.asarray(fit[name], dtype=float)
         if matrix.shape != (9,) or not np.isfinite(matrix).all() or np.max(np.abs(matrix)) > 1e6:
             raise ValueError("Invalid panorama calibration")
+    if "touchlines" in fit:
+        lines = np.asarray(fit["touchlines"], dtype=float)
+        if lines.shape != (2, 2) or not np.isfinite(lines).all():
+            fit = {name: fit[name] for name in ("forward", "inverse")}
+        else:
+            near, far = lines @ np.array([[0.0, 1.0], [1.0, 1.0]])
+            if np.any((far < -0.35) | (far > 0.3) | (near < 0.7) | (near > 1.35) | (near - far < 0.5)):
+                fit = {name: fit[name] for name in ("forward", "inverse")}
     frames = _read_keyframes(reader, sorted(matrices))
     if len(frames) != len(matrices):
         raise ValueError("Could not recover the panorama keyframes")

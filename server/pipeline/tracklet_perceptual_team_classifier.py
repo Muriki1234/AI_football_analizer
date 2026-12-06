@@ -387,6 +387,30 @@ class TrackletPerceptualTeamClassifier:
             "team_2_hex": self.team_colors_hex["team_2"],
         }
 
+    def minimap_number_candidates(self):
+        """Require repeated torso observations close to a distinct team kit."""
+        if self.team_centroids_lab is None:
+            return set()
+        centers = np.asarray(self.team_centroids_lab)
+        if delta_e_cie76(centers[0], centers[1]) < 24:
+            return set()
+
+        candidates = set()
+        for track_id, profile in self.tracklets.items():
+            prediction = self.team_assignments.get(track_id, {})
+            team = prediction.get("team_id")
+            if team not in (1, 2) or prediction.get("is_referee"):
+                continue
+            if len(profile.samples) < 2:
+                continue
+            colors = np.asarray([sample.lab_median for sample in profile.samples])
+            distances = np.linalg.norm(colors[:, None, :] - centers[None, :, :], axis=2)
+            own, other = distances[:, team - 1], distances[:, 2 - team]
+            support = (own <= self.outlier_cluster_threshold_de) & (other - own >= 12)
+            if int(np.count_nonzero(support)) >= max(2, math.ceil(0.7 * len(colors))):
+                candidates.add(int(track_id))
+        return candidates
+
     def predict(
         self,
         track_id: int,

@@ -484,6 +484,7 @@ class Tracker:
         except Exception:
             self.tracker = sv.ByteTrack()  # fallback
         self.player_id = self.ball_id = self.referee_id = None
+        self._recent_referees = []
         
         if model_path:
             self.model        = YOLO(model_path)
@@ -494,6 +495,47 @@ class Tracker:
                 elif "ball"   in n:                   self.ball_id     = i
                 elif "referee" in n:                  self.referee_id  = i
         if self.player_id is None: self.player_id = 0
+
+    @staticmethod
+    def _box_iou(boxes, box):
+        overlap = np.maximum(0, np.minimum(boxes[:, 2:], box[2:]) - np.maximum(boxes[:, :2], box[:2]))
+        intersection = np.prod(overlap, axis=1)
+        area = np.prod(np.maximum(0, boxes[:, 2:] - boxes[:, :2]), axis=1)
+        other_area = np.prod(np.maximum(0, box[2:] - box[:2]))
+        return intersection / np.maximum(1, area + other_area - intersection)
+
+    def _remove_recent_referees(self, detections, players, frame_idx):
+        """Use recent explicit referee detections to handle brief class flips."""
+        if self.referee_id is None:
+            return players
+
+        max_gap = 3 * YOLO_DETECTION_STRIDE
+        self._recent_referees = [
+            (index, boxes) for index, boxes in self._recent_referees
+            if 0 < frame_idx - index <= max_gap
+        ]
+        referees = detections.xyxy[
+            (detections.class_id == self.referee_id) & (detections.confidence >= 0.72)
+        ]
+        if len(players):
+            blocked = np.zeros(len(players), dtype=bool)
+            for box in referees:
+                blocked |= self._box_iou(players.xyxy, box) >= 0.70
+
+            if len(self._recent_referees) >= 2:
+                (older_index, older), (last_index, last) = self._recent_referees[-2:]
+                for box in last:
+                    matches = np.flatnonzero(self._box_iou(older, box) >= 0.55)
+                    if len(matches) != 1:
+                        continue
+                    advance = (frame_idx - last_index) / (last_index - older_index)
+                    predicted = box + advance * (box - older[matches[0]])
+                    blocked |= self._box_iou(players.xyxy, predicted) >= 0.65
+            players = players[~blocked]
+
+        if len(referees):
+            self._recent_referees.append((frame_idx, referees.copy()))
+        return players
 
     def _process_detections(self, ds: "sv.Detections", fidx: int, tracks: dict):
         """
@@ -524,6 +566,7 @@ class Tracker:
 
         # ByteTrack：只送球员（裁判和球都排除）
         player_ds = ds[ds.class_id == self.player_id]
+        player_ds = self._remove_recent_referees(ds, player_ds, fidx)
         d_tracks  = self.tracker.update_with_detections(player_ds)
         for d in d_tracks:
             bbox, tid = d[0].tolist(), d[4]

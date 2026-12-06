@@ -4,14 +4,35 @@ function project(matrix, x, y) {
     return [(matrix[0]*x + matrix[1]*y + matrix[2])/z, (matrix[3]*x + matrix[4]*y + matrix[5])/z];
 }
 
+function panoramaToPlane({ floor, focal, principal }, [x, y]) {
+    const theta = (x + floor[0]) / focal;
+    return [(focal * Math.tan(theta) + principal[0]) / 960,
+        ((y + floor[1]) / Math.cos(theta) + principal[1]) / 960];
+}
+
+export function fitTouchlines(panorama, fit, points) {
+    if (points.length !== 4) return null;
+    const world = points.map(point => project(fit.inverse, ...panoramaToPlane(panorama, point)));
+    if (world.some(point => !point.every(Number.isFinite))) return null;
+    const lines = [0, 2].map(i => {
+        const [x1, y1] = world[i];
+        const [x2, y2] = world[i + 1];
+        if (Math.abs(x2 - x1) < 0.3) return null;
+        const slope = (y2 - y1) / (x2 - x1);
+        return [slope, y1 - slope * x1];
+    });
+    const [near, far] = lines;
+    if (!near || !far || [0, 1].some(x => {
+        const lower = far[0] * x + far[1];
+        const upper = near[0] * x + near[1];
+        return lower < -0.35 || lower > 0.3 || upper < 0.7 || upper > 1.35 || upper - lower < 0.5;
+    })) return null;
+    return lines;
+}
+
 export function fitPanorama(panorama, points) {
     if (points.length !== landmarks.length) return null;
-    const { floor, focal, principal } = panorama;
-    const inputs = points.map(([x, y]) => {
-        const theta = (x + floor[0]) / focal;
-        return [(focal * Math.tan(theta) + principal[0]) / 960,
-            ((y + floor[1]) / Math.cos(theta) + principal[1]) / 960];
-    });
+    const inputs = points.map(point => panoramaToPlane(panorama, point));
     const world = landmarks.map(([x, y]) => [x / 105, y / 68]);
     const normal = Array.from({ length: 8 }, () => Array(9).fill(0));
     world.forEach(([x, y], k) => {
@@ -60,17 +81,25 @@ export function calibrationLines(panorama, fit) {
         return [0.5 + Math.cos(theta) * 9.15 / 105, 0.5 + Math.sin(theta) * 9.15 / 68];
     });
     const halfway = Array.from({ length: 33 }, (_, i) => [0.5, 0.25 + i / 64]);
-    return [circle, halfway].map(line => line.map(toDisplay)
+    const boundaries = (fit.touchlines || []).map(([slope, offset]) => Array.from(
+        { length: 49 }, (_, i) => [i / 48, offset + slope * i / 48],
+    ));
+    return [circle, halfway, ...boundaries].map(line => line.map(toDisplay)
         .map(([x,y]) => `${Math.max(-panoramaSize[0], Math.min(x, panoramaSize[0]*2))},${y}`).join(' '));
 }
 
-export function panoramaPositions(panorama, index, calibration, pitch) {
-    if (!calibration || !panorama?.frames?.[index]?.length) return null;
+export function panoramaPositions(panorama, index, calibration, pitch, keepEmpty = false) {
+    const frame = panorama?.frames?.[index];
+    if (!calibration || !Array.isArray(frame) || (!keepEmpty && !frame.length)) return null;
     const { forward, inverse } = calibration;
-    const positions = panorama.frames[index].flatMap(dot => {
+    const positions = frame.flatMap(dot => {
         const [x, y] = project(inverse, dot.x/960, dot.y/960);
-        if (!Number.isFinite(x+y) || x<0 || x>1 || y<0 || y>1 || 1+forward[6]*x+forward[7]*y <= 0.02) return [];
-        return [{ ...dot, x: x*pitch.length, y: y*pitch.width }];
+        if (!Number.isFinite(x+y) || x<0 || x>1 || 1+forward[6]*x+forward[7]*y <= 0.02) return [];
+        const [near, far] = calibration.touchlines || [[0, 1], [0, 0]];
+        const minY = far[0] * x + far[1];
+        const maxY = near[0] * x + near[1];
+        if (y < minY || y > maxY || maxY <= minY) return [];
+        return [{ ...dot, x: x*pitch.length, y: (y-minY)/(maxY-minY)*pitch.width }];
     });
-    return positions.length ? positions : null;
+    return keepEmpty || positions.length ? positions : null;
 }

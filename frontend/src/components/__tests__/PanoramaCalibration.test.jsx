@@ -9,14 +9,14 @@ const model = {
     frames: [[{ id: -1, tr: 1, x: 480, y: 300, t: 0 }], null],
 };
 const pitch = { length: 12000, width: 7000 };
-const marks = [[0,37.66],[0,30.34],[105,30.34],[105,37.66],[52.5,24.85],[52.5,43.15]]
-    .map(([fieldX, fieldY]) => {
+const displayPoint = ([fieldX, fieldY]) => {
         const x = 120 + fieldX/105*720;
         const y = 180 + fieldY/68*240;
         const dx = x - model.principal[0];
         return [model.focal*Math.atan(dx/model.focal)-model.floor[0],
             model.focal*(y-model.principal[1])/Math.hypot(dx,model.focal)-model.floor[1]];
-    });
+};
+const marks = [[0,37.66],[0,30.34],[105,30.34],[105,37.66],[52.5,24.85],[52.5,43.15]].map(displayPoint);
 
 afterEach(cleanup);
 
@@ -38,6 +38,25 @@ describe('Panorama calibration', () => {
         expect(target.x).toBeCloseTo(6000, -1);
         expect(target.y).toBeCloseTo(3500, -1);
         expect(panoramaPositions(model, 1, fit, pitch)).toBeNull();
+    });
+
+    it('can mark and confirm both touchlines before applying calibration', () => {
+        const onApply = vi.fn();
+        render(<PanoramaCalibration panorama={model} onApply={onApply} onClose={vi.fn()} chinese />);
+        const image = screen.getByAltText('球场全景');
+        vi.spyOn(image, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 960, height: 540 });
+        for (const [clientX, clientY] of marks) fireEvent.click(image, { clientX, clientY });
+        fireEvent.click(screen.getByRole('button', { name: '标边线以启用编号' }));
+        const apply = screen.getByRole('button', { name: '应用标定' });
+        expect(apply.disabled).toBe(true);
+        for (const [clientX, clientY] of [[10, 66], [95, 66], [10, 2], [95, 2]].map(displayPoint)) {
+            fireEvent.click(image, { clientX, clientY });
+        }
+        expect(screen.getByRole('status').textContent).toContain('绿色线条');
+        fireEvent.click(apply);
+        const [[fit]] = onApply.mock.calls;
+        expect(fit.touchlines[0][1]).toBeCloseTo(66 / 68);
+        expect(fit.touchlines[1][1]).toBeCloseTo(2 / 68);
     });
 
     it('rejects duplicate points', () => {

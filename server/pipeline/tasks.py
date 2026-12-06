@@ -1654,6 +1654,7 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                 approximate_from_tracks=os.getenv("FOOTNOVA_APPROX_MINIMAP", "1") == "1",
                 panorama_video_path=video_path if os.getenv("FOOTNOVA_PANORAMA_MINIMAP") == "1" else None,
                 prepared_panorama=session.get("_prepared_panorama"),
+                roster_candidates=team_classifier.minimap_number_candidates() if team_classifier else (),
             )
             overlay_url = _export_overlay_json(
                 session_id, tracks, tracked_bboxes, fps, total, output_dir, _vid_w, _vid_h, team_assigner.team_colors
@@ -2053,7 +2054,7 @@ def _export_position_jsons(session_id: str, tracks: dict, tracked_bboxes: dict,
                             total: int, output_dir: Path,
                             match_periods: list | None = None, target_positions=None,
                             approximate_from_tracks=False,
-                            panorama_video_path=None, prepared_panorama=None) -> tuple[str | None, str | None]:
+                            panorama_video_path=None, prepared_panorama=None, roster_candidates=None) -> tuple[str | None, str | None]:
     """
     Export two compact JSON files for the frontend canvas overlays:
 
@@ -2246,6 +2247,8 @@ def _export_position_jsons(session_id: str, tracks: dict, tracked_bboxes: dict,
             from .field_panorama import add_panorama_samples
 
             add_panorama_samples(minimap_payload, panorama_video_path, tracks["players"], tracked_bboxes, prepared=prepared_panorama)
+            if roster_candidates is not None and "panorama" in minimap_payload:
+                minimap_payload["panorama"]["roster_candidates"] = sorted(roster_candidates)
         except Exception as exc:
             print(f"[WARN] Panorama minimap unavailable (non-fatal): {exc}")
 
