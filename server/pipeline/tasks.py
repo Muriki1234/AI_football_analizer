@@ -1090,6 +1090,15 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
         # Keypoint homography already completely handles perspective and camera movement.
         enable_opt_flow = os.environ.get("ENABLE_OPTICAL_FLOW", "0") == "1"
 
+        # Online per-tracklet Lab torso color collector (zero extra video decode,
+        # gives near-100% tracklet team coverage and guides tracklet Re-ID stitching).
+        _live_color_clf = None
+        try:
+            from .tracklet_perceptual_team_classifier import TrackletPerceptualTeamClassifier
+            _live_color_clf = TrackletPerceptualTeamClassifier()
+        except Exception:
+            _live_color_clf = None
+
         # Merged path may fail (e.g. ultralytics+CUDA-streams compat). On any
         # exception, log the traceback so we can debug, then fall back to the
         # legacy 3-pass path so the user's analysis still completes.
@@ -1106,8 +1115,38 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                     progress_callback=_merge_progress,
                     sample_frame_indices=team_sample_indices,
                     sampled_frames_out=team_sample_frames,
+                    tracklet_color_collector=_live_color_clf,
                 )
                 tracks["ball"] = tracker.interpolate_ball_positions(tracks["ball"])
+                # Stitch fragmented ByteTrack IDs before 2D pitch projection
+                try:
+                    from .tracklet_stitcher import stitch_fragmented_tracklets
+                    _lab_map = {}
+                    if _live_color_clf is not None:
+                        for _tid, _prof in _live_color_clf.tracklets.items():
+                            _agg = _prof.get_aggregate_lab()
+                            if _agg is not None:
+                                _lab_map[_tid] = _agg
+                    _stitch_info = stitch_fragmented_tracklets(
+                        tracks, max_gap_frames=45, max_interp_gap=12,
+                        tracklet_lab_colors=_lab_map if _lab_map else None,
+                    )
+                    if _stitch_info.get("merges_performed", 0) > 0:
+                        print(f"[INFO] Tracklet Re-ID stitcher merged {_stitch_info['ids_before']}->{_stitch_info['ids_after']} IDs")
+                        if _live_color_clf is not None:
+                            _id_map = _stitch_info["id_mapping"]
+                            _merged_tracklets = {}
+                            for _old_tid, _prof in _live_color_clf.tracklets.items():
+                                _canon = _id_map.get(_old_tid, _old_tid)
+                                if _canon not in _merged_tracklets:
+                                    _merged_tracklets[_canon] = _prof
+                                    _prof.track_id = _canon
+                                else:
+                                    for _s in _prof.samples:
+                                        _merged_tracklets[_canon].add_sample(_s)
+                            _live_color_clf.tracklets = _merged_tracklets
+                except Exception as _st_exc:
+                    print(f"[WARN] Tracklet stitching skipped: {_st_exc}")
                 tracker.add_position_to_tracks(tracks)
                 if cam and enable_opt_flow:
                     cam.add_adjust_positions_to_tracks(tracks, cam_mov)
@@ -1128,6 +1167,8 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                 # Reset team-color sample dict — the merged path may have
                 # partially filled it before crashing
                 team_sample_frames.clear()
+                if _live_color_clf is not None:
+                    _live_color_clf.tracklets.clear()
                 _t = _time.perf_counter()
 
         if not parallel_ok and (not use_merged or not merged_ok):
@@ -1138,6 +1179,13 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                 sample_frame_indices=team_sample_indices,
                 sampled_frames_out=team_sample_frames)
             tracks["ball"] = tracker.interpolate_ball_positions(tracks["ball"])
+            try:
+                from .tracklet_stitcher import stitch_fragmented_tracklets
+                _stitch_info = stitch_fragmented_tracklets(tracks, max_gap_frames=45, max_interp_gap=12)
+                if _stitch_info.get("merges_performed", 0) > 0:
+                    print(f"[INFO] Tracklet Re-ID stitcher merged {_stitch_info['ids_before']}->{_stitch_info['ids_after']} IDs")
+            except Exception as _st_exc:
+                print(f"[WARN] Tracklet stitching skipped: {_st_exc}")
             tracker.add_position_to_tracks(tracks)
             _bench("yolo_detection", _t)
             print(f"[INFO] Captured {len(team_sample_frames)}/{len(team_sample_indices)} "
@@ -1232,7 +1280,11 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                         TrackletPerceptualTeamClassifier,
                         lab_to_bgr,
                     )
-                    _clf = TrackletPerceptualTeamClassifier()
+                    _clf = (
+                        _live_color_clf
+                        if (_live_color_clf is not None and len(_live_color_clf.tracklets) >= 2)
+                        else TrackletPerceptualTeamClassifier()
+                    )
                     for _fidx, _fimg in team_sample_frames.items():
                         if _fimg is not None and _fidx < len(tracks["players"]):
                             for _pid, _pinfo in tracks["players"][_fidx].items():
@@ -1409,6 +1461,61 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
         player_final_team      = _team_result["player_final_team"]
         segments               = _scene_result["segments"]
         team_classifier        = _team_result.get("team_classifier")
+
+        # ── 7b. Off-pitch spectator & artifact filtering (preserves on-pitch players & GKs; referees excluded) ──
+        _shared_cam_steps = None
+        try:
+            _players_list = tracks.get("players") or []
+            _f_with_p = sum(1 for _r in _players_list if _r)
+            _f_cal = sum(1 for _r in _players_list if _r and any("position_transformed" in _i for _i in _r.values()))
+            if _f_with_p > 0 and (1.0 - _f_cal / float(_f_with_p)) >= 0.50:
+                from .single_view_metrology import estimate_background_camera_affine_steps
+                _shared_cam_steps = estimate_background_camera_affine_steps(
+                    video_path, _players_list, total, stride=3
+                )
+        except Exception as _cam_exc:
+            print(f"[WARN] Background camera motion pre-estimation skipped: {_cam_exc}")
+
+        _filter_diag = None
+        try:
+            from .pitch_player_filter import filter_off_pitch_players
+            _filter_diag = filter_off_pitch_players(
+                tracks,
+                frame_dict=team_sample_frames,
+                frame_w=_vid_w,
+                frame_h=_vid_h,
+                team_assignments=player_final_team,
+                fps=fps,
+                camera_steps=_shared_cam_steps,
+            )
+            if _filter_diag.get("removed_boxes", 0) > 0:
+                print(
+                    f"[INFO] Off-pitch/spectator filter removed {_filter_diag['removed_boxes']} boxes "
+                    f"({_filter_diag['removed_tracklets']} tracklets): {_filter_diag['reasons']}"
+                )
+        except Exception as _flt_exc:
+            print(f"[WARN] Off-pitch player filter skipped: {_flt_exc}")
+
+        # ── 7c. Single-View Perspective Metrology fallback for uncalibrated grassroots footage ──
+        _metrology_info = {"applied": False}
+        try:
+            from .single_view_metrology import apply_single_view_metrology_fallback
+            _metrology_info = apply_single_view_metrology_fallback(
+                tracks,
+                fps=fps,
+                frame_w=_vid_w,
+                frame_h=_vid_h,
+                video_path=video_path,
+                camera_steps=_shared_cam_steps,
+            )
+            if _metrology_info.get("applied"):
+                print(
+                    f"[INFO] Single-View Perspective Metrology active (REDUCED_ACCURACY): "
+                    f"cam_h={_metrology_info['camera_height_m']}m, R2={_metrology_info['r2']}, "
+                    f"updated={_metrology_info['updated_points']} pts"
+                )
+        except Exception as _met_exc:
+            print(f"[WARN] Single-View Perspective Metrology fallback skipped: {_met_exc}")
 
         # ── 8. 球权检测（串行，写入 tracks；需要 B 的 player_final_team）──
         team_control  = []
@@ -1599,6 +1706,9 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
         player_summary = _compute_player_summary(
             tracks, tracked_bboxes, team_control, fps=fps, segments=segments,
             team_colors=team_assigner.team_colors, target_positions=target_positions)
+        if _metrology_info.get("applied") and isinstance(player_summary, dict):
+            player_summary["speed_calibration_engine"] = "single_view_perspective_metrology"
+            player_summary["calibration_tier"] = "REDUCED_ACCURACY"
         _bench("compute_summary", _t)
 
         cache_payload = {

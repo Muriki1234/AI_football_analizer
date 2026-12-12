@@ -89,6 +89,27 @@ class TestPitchHomographyRobustness(unittest.TestCase):
         res = transformer.transform_points(pts)
         np.testing.assert_allclose(res, pts)
 
+    def test_five_point_high_reprojection_outlier_rejected(self):
+        """A 4-of-5 fit with a multi-meter outlier on the 5th point has 0 redundancy and must be rejected."""
+        vt = ViewTransformer()
+        # Four clean center-circle / halfway correspondences plus a 5th shifted by ~9m in pitch space
+        src_pts = np.array([
+            [1920.0, 370.0],
+            [1910.0, 470.0],
+            [1915.0, 600.0],
+            [1485.0, 510.0],
+            [2095.0, 640.0],
+        ], dtype=np.float32)
+        dst_pts = np.array([
+            [6000.0, 0.0],
+            [6000.0, 2585.0],
+            [6000.0, 4415.0],
+            [5085.0, 3500.0],
+            [6915.0, 4400.0],  # distorted Y by ~9m relative to circle
+        ], dtype=np.float32)
+        H = vt.compute_homography_ransac(src_pts, dst_pts)
+        self.assertIsNone(H)
+
 
 if __name__ == '__main__':
     unittest.main()

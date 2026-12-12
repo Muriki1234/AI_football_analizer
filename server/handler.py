@@ -409,33 +409,48 @@ def _maybe_normalize_video(video_path: Path) -> bool:
 
     tmp_path = video_path.with_suffix(".normalized.mp4")
     
-    # Scale filter only if needed
-    scale_cuda = f"-vf scale_cuda=-2:{_MAX_ANALYSIS_HEIGHT}" if needs_downscale else ""
-    scale_cpu = f"-vf scale=-2:{_MAX_ANALYSIS_HEIGHT}" if needs_downscale else ""
-    
     # Framerate filter
     fps_arg = ["-r", "30"] if needs_decimate else []
 
-    # Try GPU encoder first, fall back to CPU.
-    for encoder in ("h264_nvenc", "libx264"):
-        if encoder == "h264_nvenc":
-            cmd = [
-                "ffmpeg", "-y", 
-                "-hwaccel", "cuda", 
+    # Try GPU encoder first (1: full CUDA decode+scale+nvenc with explicit nv12 format to
+    # prevent ffmpeg inserting unsupported CPU auto_scaler_0 on CUDA frames; 2: CPU decode/scale
+    # + GPU h264_nvenc for 10-bit/HDR/non-standard screen recordings; 3: CPU libx264 fallback).
+    encoder_plans = [
+        (
+            "h264_nvenc(cuda)",
+            [
+                "ffmpeg", "-y",
+                "-hwaccel", "cuda",
                 "-hwaccel_output_format", "cuda",
                 "-i", str(video_path),
-            ]
-            if scale_cuda:
-                cmd.extend(["-vf", f"scale_cuda=-2:{_MAX_ANALYSIS_HEIGHT}"])
-            cmd.extend(fps_arg)
-            cmd.extend(["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "28", "-an", str(tmp_path)])
-        else:
-            cmd = ["ffmpeg", "-y", "-i", str(video_path)]
-            if scale_cpu:
-                cmd.extend(["-vf", f"scale=-2:{_MAX_ANALYSIS_HEIGHT}"])
-            cmd.extend(fps_arg)
-            cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-an", str(tmp_path)])
-            
+                *(["-vf", f"scale_cuda=-2:{_MAX_ANALYSIS_HEIGHT}:format=nv12"] if needs_downscale else ["-vf", "scale_cuda=format=nv12"]),
+                *fps_arg,
+                "-c:v", "h264_nvenc", "-preset", "p1", "-cq", "28", "-an", str(tmp_path),
+            ],
+        ),
+        (
+            "h264_nvenc(cpu_scale)",
+            [
+                "ffmpeg", "-y",
+                "-i", str(video_path),
+                *(["-vf", f"scale=-2:{_MAX_ANALYSIS_HEIGHT},format=yuv420p"] if needs_downscale else ["-vf", "format=yuv420p"]),
+                *fps_arg,
+                "-c:v", "h264_nvenc", "-preset", "p1", "-cq", "28", "-an", str(tmp_path),
+            ],
+        ),
+        (
+            "libx264",
+            [
+                "ffmpeg", "-y",
+                "-i", str(video_path),
+                *(["-vf", f"scale=-2:{_MAX_ANALYSIS_HEIGHT},format=yuv420p"] if needs_downscale else ["-vf", "format=yuv420p"]),
+                *fps_arg,
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-an", str(tmp_path),
+            ],
+        ),
+    ]
+
+    for encoder, cmd in encoder_plans:
         try:
             result = _sp.run(cmd, capture_output=True, text=True, timeout=600)
             if result.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 1024:

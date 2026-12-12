@@ -58,10 +58,13 @@ except ImportError:
 # ── 配置 ────────────────────────────────────────────────────────────────────
 YOLO_DETECTION_STRIDE = 3    # 每3帧检测一次（原2）
 YOLO_BATCH_SIZE       = 240  # 单批处理帧数（240 = 彻底填满剩余的24GB VRAM以换取极速吞吐）
-KEYPOINT_STRIDE       = 20   # 每20帧检测一次关键点
+KEYPOINT_STRIDE       = int(os.environ.get("KEYPOINT_STRIDE", "10"))   # 每10帧检测一次关键点（避免快速平移期间线性插值滞后导致全员幽灵冲刺）
 MINIMAP_SMOOTH_WINDOW = 25
-SPEED_SMOOTH_WINDOW   = 7
-PLAYER_CONF           = 0.59  # 球员/球检测置信度（同时适用于球）
+SPEED_SMOOTH_WINDOW   = 5    # 速度计算用的 2D 坐标平滑窗口（避免过度抹平真实冲刺）
+PLAYER_CONF           = float(os.environ.get("PLAYER_CONF", "0.50"))  # 球员检测置信度
+BALL_CONF             = float(os.environ.get("BALL_CONF", "0.20"))    # 足球检测主置信度（初始化/重捕获）
+BALL_CONFIRM_CONF     = float(os.environ.get("BALL_CONFIRM_CONF", "0.10"))  # 连续轨迹内的时空门控确认阈值
+BASE_INFERENCE_CONF   = min(PLAYER_CONF, BALL_CONF, BALL_CONFIRM_CONF, 0.10)  # retain ByteTrack's second-pass candidates
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -394,76 +397,9 @@ def interpolate_ball_positions_spline(ball_positions: list) -> list:
     - Rejects teleportation outliers (false ball detections on shoes/signs)
     - Interpolates parabolic ballistic flight curves across dropouts
     """
-    try:
-        from .ball_trajectory_physics_interpolator import BallTrajectoryPhysicsInterpolator
-        interpolator = BallTrajectoryPhysicsInterpolator(
-            max_dropout_gap=15,
-            max_physical_speed_px_per_frame=120.0,
-        )
-        return interpolator.interpolate_ball_trajectory(ball_positions, len(ball_positions))
-    except Exception:
-        pass
-
-    n = len(ball_positions)
-    raw = [ball_positions[i].get(1, {}).get("bbox") for i in range(n)]
-
-    known_idx = [i for i, b in enumerate(raw) if b is not None]
-    if len(known_idx) < 2:
-        return ball_positions
-
-    coords = {c: np.array([raw[i][j] for i in known_idx], dtype=float)
-              for j, c in enumerate(["x1", "y1", "x2", "y2"])}
-    idx_arr = np.array(known_idx, dtype=float)
-
-    result = list(ball_positions)
-
-    # Group missing indices into contiguous gap segments
-    missing = sorted(set(range(n)) - set(known_idx))
-    if not missing:
-        return result
-
-    gaps = []
-    seg_start = prev = missing[0]
-    for m in missing[1:]:
-        if m != prev + 1:
-            gaps.append((seg_start, prev))
-            seg_start = m
-        prev = m
-    gaps.append((seg_start, prev))
-
-    # Fit global cubic spline on known points (only if enough points)
-    if len(known_idx) >= 4:
-        splines = {c: UnivariateSpline(idx_arr, coords[c], k=3, s=0, ext=3)
-                   for c in ["x1", "y1", "x2", "y2"]}
-    else:
-        splines = None
-
-    for gap_start, gap_end in gaps:
-        gap_len = gap_end - gap_start + 1
-
-        if splines is not None and gap_len <= 30:
-            # Cubic spline for short gaps
-            for fi in range(gap_start, gap_end + 1):
-                bbox = [float(splines[c](fi)) for c in ["x1", "y1", "x2", "y2"]]
-                result[fi] = {1: {"bbox": bbox}}
-        else:
-            # Linear fallback for long gaps or insufficient known points
-            before = [k for k in known_idx if k < gap_start]
-            after  = [k for k in known_idx if k > gap_end]
-            if not before or not after:
-                nearest = before[-1] if before else after[0]
-                for fi in range(gap_start, gap_end + 1):
-                    result[fi] = {1: {"bbox": list(raw[nearest])}}
-            else:
-                k0, k1 = before[-1], after[0]
-                b0, b1 = raw[k0], raw[k1]
-                span = k1 - k0
-                for fi in range(gap_start, gap_end + 1):
-                    t = (fi - k0) / span
-                    bbox = [b0[j] + t * (b1[j] - b0[j]) for j in range(4)]
-                    result[fi] = {1: {"bbox": bbox}}
-
-    return result
+    from .ball_trajectory_physics_interpolator import BallTrajectoryPhysicsInterpolator
+    return BallTrajectoryPhysicsInterpolator(max_dropout_gap=8).interpolate_ball_trajectory(
+        ball_positions, len(ball_positions))
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -477,13 +413,16 @@ class Tracker:
             self.tracker = AdaptiveByteTracker(
                 base_fps=25.0,
                 base_stride=YOLO_DETECTION_STRIDE,
-                track_activation_threshold=PLAYER_CONF,
-                minimum_matching_threshold=0.80,
-                base_lost_buffer_frames=15,
+                track_activation_threshold=min(PLAYER_CONF, 0.40),
+                minimum_matching_threshold=0.90,
+                base_lost_buffer_frames=36,
+                minimum_consecutive_frames=2,
             )
         except Exception:
-            self.tracker = sv.ByteTrack()  # fallback
+            self.tracker = sv.ByteTrack(minimum_consecutive_frames=2) if sv is not None else None
         self.player_id = self.ball_id = self.referee_id = None
+        self._last_ball_state = None     # (frame_idx, cx, cy) for temporal ball disambiguation
+        self._pending_ball_state = None  # (frame_idx, cx, cy) tentative re-acquisition confirmation buffer
         
         if model_path:
             self.model        = YOLO(model_path)
@@ -504,8 +443,17 @@ class Tracker:
         tracks["players"][fidx] = {}
         tracks["referees"][fidx] = {}
         tracks["ball"][fidx]    = {}
+        tracks.setdefault('ball_candidate_evidence', {})[fidx] = dict(
+            candidates=[], ground_candidate_indices=[], selected_match_ball_index=None,
+            reason='no_emitted_ball_candidates')
+        # Detector observations and tracker identities are different evidence.
+        # Keep unassociated people visible to downstream competition audits.
+        tracks.setdefault('player_detection_evidence', {})[fidx] = dict(
+            observations=[], unassociated_count=0)
 
         if ds is None or len(ds) == 0:
+            # Missing detections still advance the tracker clock and expire lost tracks.
+            self.tracker.update_with_detections(sv.Detections.empty())
             return
 
         # Goalkeeper → player
@@ -513,21 +461,173 @@ class Tracker:
             if "goalkeeper" in self.class_names[cid].lower():
                 ds.class_id[k] = self.player_id
 
-        # 球：原始 YOLO 输出，取置信度最高的一个
-        ball_best_conf = -1
+        # 球：收集全部候选，双阈值时空门控 + 瞬移二次确认，消除孤立误检并提升弱模糊球检出率
+        ball_candidates = []
+        high_ball_records = []
+        low_ball_records = []
+        from .ball_observation_provenance import detector_ball_record
         for k in range(len(ds)):
             if ds.class_id[k] == self.ball_id:
                 conf = float(ds.confidence[k])
-                if conf > ball_best_conf:
-                    ball_best_conf = conf
-                    tracks["ball"][fidx][1] = {"bbox": ds.xyxy[k].tolist()}
+                box = ds.xyxy[k]
+                rec = detector_ball_record(box, conf, fidx)
+                ball_candidates.append(rec)
+                bw = float(box[2] - box[0])
+                bh = float(box[3] - box[1])
+                if bw <= 0.0 or bh <= 0.0:
+                    continue
+                aspect = bw / bh
+                # Reject elongated or oversized non-ball artifacts (banners, shoes, torso fragments)
+                if not (0.40 <= aspect <= 2.50) or max(bw, bh) > 120.0:
+                    continue
+                if conf >= BALL_CONF:
+                    high_ball_records.append((conf, box, rec))
+                elif conf >= BALL_CONFIRM_CONF:
+                    low_ball_records.append((conf, box, rec))
 
-        # ByteTrack：只送球员（裁判和球都排除）
-        player_ds = ds[ds.class_id == self.player_id]
+        last_ball_state = getattr(self, "_last_ball_state", None)
+        pending_ball_state = getattr(self, "_pending_ball_state", None)
+        chosen_box, chosen_rec = None, None
+        if high_ball_records:
+            if len(high_ball_records) == 1 or last_ball_state is None:
+                _, chosen_box, chosen_rec = max(high_ball_records, key=lambda x: x[0])
+            else:
+                last_f, last_cx, last_cy = last_ball_state
+                gap = max(1, fidx - last_f)
+                if gap <= 30:
+                    max_reach_px = max(120.0, 45.0 * gap)
+                    def _ball_score(item):
+                        c, box, _ = item
+                        cx, cy = (box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5
+                        dist = math.hypot(cx - last_cx, cy - last_cy)
+                        prox_bonus = max(0.0, 1.0 - dist / max_reach_px)
+                        return prox_bonus * 0.75 + c * 0.25
+                    _, chosen_box, chosen_rec = max(high_ball_records, key=_ball_score)
+                else:
+                    _, chosen_box, chosen_rec = max(high_ball_records, key=lambda x: x[0])
+        elif low_ball_records and last_ball_state is not None:
+            # Dual-threshold hysteresis: accept 0.10..0.20 ball only within tight short-gap kinematic gate
+            last_f, last_cx, last_cy = last_ball_state
+            gap = fidx - last_f
+            if 1 <= gap <= 12:
+                max_gate_px = min(260.0, max(95.0, 28.0 * gap))
+                near_low = [
+                    item for item in low_ball_records
+                    if math.hypot((item[1][0] + item[1][2]) * 0.5 - last_cx,
+                                  (item[1][1] + item[1][3]) * 0.5 - last_cy) <= max_gate_px
+                ]
+                if near_low:
+                    _, chosen_box, chosen_rec = max(
+                        near_low,
+                        key=lambda item: (
+                            max(0.0, 1.0 - math.hypot((item[1][0] + item[1][2]) * 0.5 - last_cx,
+                                                      (item[1][1] + item[1][3]) * 0.5 - last_cy) / max_gate_px) * 0.65
+                            + item[0] * 0.35
+                        ),
+                    )
+
+        if chosen_box is not None and chosen_rec is not None:
+            cand_cx = float((chosen_box[0] + chosen_box[2]) * 0.5)
+            cand_cy = float((chosen_box[1] + chosen_box[3]) * 0.5)
+            accept_ball = True
+            if last_ball_state is not None:
+                last_f, last_cx, last_cy = last_ball_state
+                gap = fidx - last_f
+                if 1 <= gap <= 15:
+                    jump_dist = math.hypot(cand_cx - last_cx, cand_cy - last_cy)
+                    max_direct_jump = max(240.0, 55.0 * gap)
+                    if jump_dist > max_direct_jump:
+                        # Potential single-frame false-positive teleport: require 2-frame confirmation
+                        confirmed_reacq = False
+                        if pending_ball_state is not None:
+                            pf, pcx, pcy = pending_ball_state
+                            pgap = fidx - pf
+                            if 1 <= pgap <= 15 and math.hypot(cand_cx - pcx, cand_cy - pcy) <= max(160.0, 50.0 * pgap):
+                                confirmed_reacq = True
+                        if confirmed_reacq:
+                            self._pending_ball_state = None
+                        else:
+                            self._pending_ball_state = (fidx, cand_cx, cand_cy)
+                            accept_ball = False
+            if accept_ball:
+                tracks["ball"][fidx][1] = chosen_rec
+                self._last_ball_state = (fidx, cand_cx, cand_cy)
+                self._pending_ball_state = None
+
+        # Record referees separately while keeping them strictly excluded from player tracking
+        ref_boxes_strong = []
+        referee_id = getattr(self, "referee_id", None)
+        if referee_id is not None:
+            ref_idx = 1
+            for k in range(len(ds)):
+                if ds.class_id[k] == referee_id and float(ds.confidence[k]) >= 0.35:
+                    rbox = ds.xyxy[k]
+                    rconf = float(ds.confidence[k])
+                    tracks["referees"][fidx][ref_idx] = {
+                        "bbox": rbox.tolist(),
+                        "confidence": rconf,
+                        "observation_source": "detector",
+                    }
+                    if rconf >= 0.50:
+                        ref_boxes_strong.append(rbox)
+                    ref_idx += 1
+
+        # Retain all emitted candidates before winner selection. A verified boundary
+        # supplies a separate ground-control pool; raw/airborne tracking is preserved.
+        from .ball_pitch_region import screen_ground_ball_candidates
+        boundaries = getattr(self, 'ball_pitch_boundaries', None) or {}
+        candidate_evidence = screen_ground_ball_candidates(
+            ball_candidates, boundaries.get(fidx),
+            source_sha256=getattr(self, 'source_sha256', ''), frame=fidx)
+        tracks.setdefault('ball_candidate_evidence', {})[fidx] = candidate_evidence
+
+        # ByteTrack's second association pass needs low-confidence observations.
+        # New identities still require PLAYER_CONF inside ByteTrack itself.
+        # Also suppress duplicate Player detections that strongly overlap a confident Referee box.
+        p_mask = (ds.class_id == self.player_id) & (ds.confidence > 0.10)
+        if ref_boxes_strong and np.any(p_mask):
+            for k in np.flatnonzero(p_mask):
+                pb = ds.xyxy[k]
+                p_area = max(0.0, float(pb[2] - pb[0])) * max(0.0, float(pb[3] - pb[1]))
+                if p_area <= 0.0:
+                    continue
+                for rb in ref_boxes_strong:
+                    ix1 = max(float(pb[0]), float(rb[0]))
+                    iy1 = max(float(pb[1]), float(rb[1]))
+                    ix2 = min(float(pb[2]), float(rb[2]))
+                    iy2 = min(float(pb[3]), float(rb[3]))
+                    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                    if inter <= 0.0:
+                        continue
+                    r_area = max(0.0, float(rb[2] - rb[0])) * max(0.0, float(rb[3] - rb[1]))
+                    iou = inter / max(p_area + r_area - inter, 1e-6)
+                    if iou >= 0.55:
+                        p_mask[k] = False
+                        break
+        player_ds = ds[p_mask]
         d_tracks  = self.tracker.update_with_detections(player_ds)
         for d in d_tracks:
             bbox, tid = d[0].tolist(), d[4]
-            tracks["players"][fidx][tid] = {"bbox": bbox}
+            tracks["players"][fidx][tid] = {
+                "bbox": bbox, "confidence": float(d[2]),
+                "observation_source": "detector", "track_id": int(tid),
+            }
+
+        observations = []
+        for k in range(len(player_ds)):
+            box = player_ds.xyxy[k]
+            # An emitted track uses the actual input detector box. Do not
+            # guess identities for unmatched or ambiguous observations.
+            matches = [int(tid) for tid, info in tracks["players"][fidx].items()
+                       if np.array_equal(box, np.asarray(info["bbox"], dtype=box.dtype))]
+            observations.append(dict(
+                bbox=box.tolist(), confidence=float(player_ds.confidence[k]),
+                observation_source='detector', source_frame=int(fidx),
+                track_id=matches[0] if len(matches) == 1 else None,
+                identity_verified=False))
+        tracks['player_detection_evidence'][fidx] = dict(
+            observations=observations,
+            unassociated_count=sum(o['track_id'] is None for o in observations))
 
     def get_object_tracks(self, frames: list) -> dict:
         total = len(frames)
@@ -541,7 +641,7 @@ class Tracker:
         for i in range(0, len(det_indices), YOLO_BATCH_SIZE):
             batch_idx    = det_indices[i:i+YOLO_BATCH_SIZE]
             batch_frames = [frames[idx] for idx in batch_idx]
-            results      = self.model.predict(batch_frames, conf=PLAYER_CONF, iou=0.45,
+            results      = self.model.predict(batch_frames, conf=BASE_INFERENCE_CONF, iou=0.45,
                                               verbose=False, half=True, imgsz=1280)
             for res, fidx in zip(results, batch_idx):
                 det_dict[fidx] = res
@@ -556,45 +656,11 @@ class Tracker:
 
     def _interpolate_tracks(self, tracks: dict, total_frames: int):
         """Vectorized interpolation using np.interp (1000x faster than interp1d in loop)."""
+        from .bytetrack_adaptive_compensator import interpolate_sparse_tracks
         for obj in ("players", "referees"):
-            # 1. Single pass to gather observations per track ID
-            id_obs = {}
-            for fi, fd in enumerate(tracks[obj]):
-                if not fd:
-                    continue
-                for tid, item in fd.items():
-                    b = item.get("bbox")
-                    if b and len(b) == 4 and b[2] > b[0] and b[3] > b[1]:
-                        if tid not in id_obs:
-                            id_obs[tid] = {"fidxs": [], "bboxes": []}
-                        id_obs[tid]["fidxs"].append(fi)
-                        id_obs[tid]["bboxes"].append(b)
-
-            # 2. Vectorized NumPy interpolation per track ID
-            for tid, obs in id_obs.items():
-                fidxs = obs["fidxs"]
-                if len(fidxs) < 2:
-                    continue
-                bboxes = np.asarray(obs["bboxes"], dtype=np.float32)
-                start_fi = fidxs[0]
-                end_fi = fidxs[-1]
-
-                # Interpolate only the span between first and last detection
-                target_fis = np.arange(start_fi, end_fi + 1, dtype=np.float32)
-                interp_bboxes = np.empty((len(target_fis), 4), dtype=np.float32)
-                xp = np.asarray(fidxs, dtype=np.float32)
-
-                for c in range(4):
-                    interp_bboxes[:, c] = np.interp(target_fis, xp, bboxes[:, c])
-
-                # Fill back missing frames into tracks
-                for offset, fi_int in enumerate(range(start_fi, end_fi + 1)):
-                    if not tracks[obj][fi_int]:
-                        tracks[obj][fi_int] = {}
-                    if tid not in tracks[obj][fi_int]:
-                        ib = [float(x) for x in interp_bboxes[offset]]
-                        if ib[2] > ib[0] and ib[3] > ib[1]:
-                            tracks[obj][fi_int][tid] = {"bbox": ib}
+            tracks[obj] = interpolate_sparse_tracks(
+                tracks[obj], total_frames,
+                max_gap_frames=max(1, 2 * YOLO_DETECTION_STRIDE))
 
         # 3. Ball Trajectory Ballistic Interpolation & Outlier Filtering
         try:
@@ -628,6 +694,7 @@ class Tracker:
         sample_set = set(int(i) for i in (sample_frame_indices or [])
                          if 0 <= int(i) < total_frames)
 
+        pitch_y_bounds = None
         for start_idx, chunk in stream_video_chunks(video_path, chunk_size):
             if sampled_frames_out is not None and sample_set:
                 end_idx = start_idx + len(chunk)
@@ -635,13 +702,37 @@ class Tracker:
                     if start_idx <= fidx < end_idx and fidx not in sampled_frames_out:
                         sampled_frames_out[fidx] = chunk[fidx - start_idx].copy()
 
+            # Dynamic Pitch ROI Cropping for 4K / Ultra-wide panoramic footage (Tier 2 feature)
+            if pitch_y_bounds is None and len(chunk) > 0:
+                ch_h, ch_w = chunk[0].shape[:2]
+                enable_roi = os.environ.get("ENABLE_PITCH_ROI_CROP", "auto")
+                if enable_roi == "1" or (enable_roi == "auto" and ch_w >= 2560 and (ch_w / max(1, ch_h)) >= 1.9):
+                    try:
+                        from server.pipeline.pitch_roi_crop_detector import PitchROICropDetector
+                        roi_detector = PitchROICropDetector(pad_px=48)
+                        y_min, y_max = roi_detector.estimate_pitch_vertical_bounds(chunk[0])
+                        if (y_max - y_min) < ch_h * 0.88:
+                            pitch_y_bounds = (y_min, y_max)
+                            print(f"[INFO] Activated 4K/Panoramic Pitch-ROI Cropping: Y=[{y_min}, {y_max}], area reduced by {(1 - (y_max - y_min) / ch_h)*100:.1f}%", flush=True)
+                    except Exception as roi_exc:
+                        print(f"[WARN] Pitch-ROI cropping estimation skipped: {roi_exc}", flush=True)
+
             det_local = list(range(0, len(chunk), YOLO_DETECTION_STRIDE))
             det_dict  = {}
             for i in range(0, len(det_local), YOLO_BATCH_SIZE):
                 batch_l = det_local[i:i+YOLO_BATCH_SIZE]
-                results = self.model.predict([chunk[j] for j in batch_l],
-                                             conf=PLAYER_CONF, iou=0.45,
-                                             verbose=False, half=True, imgsz=1280)
+                if pitch_y_bounds is not None:
+                    y_min, y_max = pitch_y_bounds
+                    cropped_batch = [chunk[j][y_min:y_max, :] for j in batch_l]
+                    results = self.model.predict(cropped_batch, conf=BASE_INFERENCE_CONF, iou=0.45,
+                                                 verbose=False, half=True, imgsz=1280)
+                    for res in results:
+                        if hasattr(res, "boxes") and res.boxes is not None and len(res.boxes) > 0:
+                            res.boxes.xyxy[:, [1, 3]] += y_min
+                else:
+                    results = self.model.predict([chunk[j] for j in batch_l],
+                                                 conf=BASE_INFERENCE_CONF, iou=0.45,
+                                                 verbose=False, half=True, imgsz=1280)
                 for res, local_idx in zip(results, batch_l):
                     det_dict[local_idx] = res
 
@@ -671,6 +762,7 @@ class Tracker:
 
     def add_position_to_tracks(self, tracks: dict):
         for obj, otracks in tracks.items():
+            if obj not in ("players", "ball", "referees") or not isinstance(otracks, list): continue
             for fnum, track in enumerate(otracks):
                 if not track: continue
                 for tid, info in track.items():
@@ -852,6 +944,7 @@ class CameraMovementEstimator:
 
     def add_adjust_positions_to_tracks(self, tracks: dict, cam_movement: list):
         for obj, otracks in tracks.items():
+            if obj not in ("players", "ball", "referees") or not isinstance(otracks, list): continue
             for fnum, track in enumerate(otracks):
                 mv = cam_movement[fnum]
                 for info in track.values():
@@ -909,7 +1002,7 @@ class KeypointDetector:
                              if res.keypoints.conf is not None
                              else np.ones(len(xy)))
                     for kid, (x, y) in enumerate(xy):
-                        if confs[kid] > 0.65 and (x!=0 or y!=0):
+                        if confs[kid] > 0.40 and (x!=0 or y!=0):
                             kps[kid] = [float(x), float(y)]
                 sampled[fidx] = kps
 
@@ -971,7 +1064,7 @@ class KeypointDetector:
                                  if res.keypoints.conf is not None
                                  else np.ones(len(xy)))
                         for kid, (x, y) in enumerate(xy):
-                            if confs[kid] > 0.65 and (x != 0 or y != 0):
+                            if confs[kid] > 0.40 and (x != 0 or y != 0):
                                 kps[kid] = [float(x), float(y)]
                     sampled[global_idx] = kps
 
@@ -1008,7 +1101,8 @@ def run_merged_streaming_pipeline(video_path: str, total_frames: int,
                                    chunk_size: int = 150,
                                    progress_callback=None,
                                    sample_frame_indices=None,
-                                   sampled_frames_out: dict = None) -> tuple:
+                                   sampled_frames_out: dict = None,
+                                   tracklet_color_collector=None) -> tuple:
     """
     Returns (tracks, cam_movement, keypoints_full).
 
@@ -1078,13 +1172,13 @@ def run_merged_streaming_pipeline(video_path: str, total_frames: int,
     # so the pool can safely call .predict from multiple threads after.
     # Hardware-aware precision and resolution adaptation
     yolo_half = bool(use_cuda_streams)
-    yolo_imgsz = int(os.environ.get("YOLO_IMGSZ", "1280" if use_cuda_streams else "960"))
+    yolo_imgsz = int(os.environ.get("YOLO_IMGSZ", "1280"))
     kpt_imgsz = int(os.environ.get("KPT_IMGSZ", "640"))
 
     print(f"[MERGED] Warming up YOLO + keypoint models (half={yolo_half}, imgsz={yolo_imgsz})...")
     _warmup = np.zeros((480, 640, 3), dtype=np.uint8)
     try:
-        tracker.model.predict([_warmup], conf=PLAYER_CONF, iou=0.45,
+        tracker.model.predict([_warmup], conf=BASE_INFERENCE_CONF, iou=0.45,
                               verbose=False, half=yolo_half, imgsz=yolo_imgsz)
         kpt_detector.model.predict([_warmup], conf=0.1,
                                     verbose=False, half=yolo_half, imgsz=kpt_imgsz)
@@ -1097,11 +1191,11 @@ def run_merged_streaming_pipeline(video_path: str, total_frames: int,
         if use_cuda_streams:
             with torch.cuda.stream(yolo_stream):
                 return tracker.model.predict(
-                    frames, conf=PLAYER_CONF, iou=0.45,
+                    frames, conf=BASE_INFERENCE_CONF, iou=0.45,
                     verbose=False, half=yolo_half, imgsz=yolo_imgsz,
                 )
         return tracker.model.predict(
-            frames, conf=PLAYER_CONF, iou=0.45,
+            frames, conf=BASE_INFERENCE_CONF, iou=0.45,
             verbose=False, half=yolo_half, imgsz=yolo_imgsz,
         )
 
@@ -1109,10 +1203,10 @@ def run_merged_streaming_pipeline(video_path: str, total_frames: int,
         if use_cuda_streams:
             with torch.cuda.stream(kpt_stream):
                 return kpt_detector.model.predict(
-                    frames, conf=0.1, verbose=False, half=True, imgsz=640,
+                    frames, conf=0.1, verbose=False, half=yolo_half, imgsz=kpt_imgsz,
                 )
         return kpt_detector.model.predict(
-            frames, conf=0.1, verbose=False, half=True, imgsz=640,
+            frames, conf=0.1, verbose=False, half=yolo_half, imgsz=kpt_imgsz,
         )
 
     def _run_optical_flow_chunk(chunk, start_idx):
@@ -1191,6 +1285,10 @@ def run_merged_streaming_pipeline(video_path: str, total_frames: int,
     # one runs optical flow asynchronously on CPU.
     with ThreadPoolExecutor(max_workers=3) as pool:
         for start_idx, chunk in video_stream_func(video_path, chunk_size):
+            if start_idx >= total_frames:
+                break
+            if start_idx + len(chunk) > total_frames:
+                chunk = chunk[: total_frames - start_idx]
             # Snapshot any sample frames the team-color stage asked for
             if sampled_frames_out is not None and sample_set:
                 end_idx = start_idx + len(chunk)
@@ -1288,6 +1386,17 @@ def run_merged_streaming_pipeline(video_path: str, total_frames: int,
                     ds.xyxy[:, 1] += float(y_offset)
                     ds.xyxy[:, 3] += float(y_offset)
                 tracker._process_detections(ds, global_idx, tracks)
+                if tracklet_color_collector is not None and local_idx < len(chunk):
+                    _fr_img = chunk[local_idx]
+                    for _tid, _pinfo in tracks["players"][global_idx].items():
+                        _prof = tracklet_color_collector.tracklets.get(_tid)
+                        if _prof is None or (len(_prof.samples) < 6 and (global_idx - _prof.last_frame_idx) >= 12):
+                            _bb = _pinfo.get("bbox")
+                            if _bb and len(_bb) == 4:
+                                try:
+                                    tracklet_color_collector.add_observation(global_idx, _tid, _bb, _fr_img)
+                                except Exception:
+                                    pass
 
             # ── Process keypoint results ──
             for local_idx, res in zip(kpt_local, kpt_results):
@@ -1301,7 +1410,7 @@ def run_merged_streaming_pipeline(video_path: str, total_frames: int,
                              if res.keypoints.conf is not None
                              else np.ones(len(xy)))
                     for kid, (x, y) in enumerate(xy):
-                        if confs[kid] > 0.65 and (x != 0 or y != 0):
+                        if confs[kid] > 0.40 and (x != 0 or y != 0):
                             kps[kid] = [float(x), float(y)]
                 sampled_kpts[global_idx] = kps
 
@@ -1396,15 +1505,17 @@ class ViewTransformer:
         28: (6915,  3500),   # center_circle_right
     }
 
-    def __init__(self):
+    def __init__(self, max_stale_frames: int = 15):
         self.scale_factor = 0.01
         self.minimap_scale = 1.0
+        self.max_stale_frames = int(max_stale_frames)
         self._last_H = None
         self._last_transformer = None
+        self._last_valid_fnum = None
         self.frame_homographies = []
         try:
             from server.pipeline.keypoint_gating import HomographyCache
-            self.homography_cache = HomographyCache(tolerance_px=1.0)
+            self.homography_cache = HomographyCache(tolerance_px=0.25)
         except Exception:
             self.homography_cache = None
 
@@ -1422,18 +1533,27 @@ class ViewTransformer:
         H, mask = cv2.findHomography(
             src_arr, dst_arr,
             method=cv2.RANSAC,
-            ransacReprojThreshold=250.0,
+            ransacReprojThreshold=150.0,
             maxIters=3000,
             confidence=0.999
         )
+        if H is None or mask is None or int((mask.ravel() == 1).sum()) < 4:
+            H, mask = cv2.findHomography(
+                src_arr, dst_arr,
+                method=cv2.RANSAC,
+                ransacReprojThreshold=250.0,
+                maxIters=3000,
+                confidence=0.999
+            )
         if H is None or mask is None:
             return None
 
         inliers = mask.ravel() == 1
         n_inliers = int(inliers.sum())
         inlier_ratio = n_inliers / float(len(src_arr))
+        min_req_inliers = 5 if len(src_arr) >= 5 else 4
 
-        if n_inliers < 4 or inlier_ratio < 0.50:
+        if n_inliers < min_req_inliers or inlier_ratio < 0.50:
             return None
 
         src_in = src_arr[inliers]
@@ -1452,6 +1572,18 @@ class ViewTransformer:
         if abs(H[2, 2]) < 1e-8:
             return None
         H = H / H[2, 2]
+        if (H[2, 0] * 640.0 + H[2, 1] * 500.0 + H[2, 2]) < 0:
+            H = -H
+
+        try:
+            proj = cv2.perspectiveTransform(src_arr.reshape(-1, 1, 2), H).reshape(-1, 2)
+            reproj_errs = np.linalg.norm(proj - dst_arr, axis=1)
+        except Exception:
+            return None
+        if not np.isfinite(reproj_errs).all():
+            return None
+        if int(np.sum(reproj_errs <= 250.0)) < min_req_inliers or float(np.median(reproj_errs)) > 150.0:
+            return None
         return H
 
     @staticmethod
@@ -1462,8 +1594,8 @@ class ViewTransformer:
         2. Horizon does not intersect lower image (w > 0.05).
         3. Projected field coordinates fall within sensible pitch limits.
         4. Field quadrilateral is strictly convex and non-degenerate.
-        5. Vertical pitch span (Y span) is not collapsed to a line (>= 10m).
-        6. Field area is within plausible broadcast limits (300m² .. 18000m²).
+        5. Vertical pitch span (Y span) is not collapsed to a line (>= 15m).
+        6. Field area is within plausible broadcast limits (100m² .. 50000m²).
         """
         if H is None:
             return False
@@ -1471,23 +1603,26 @@ class ViewTransformer:
         if abs(det) < 1e-4 or np.isnan(det) or np.isinf(det):
             return False
 
+        if (H[2, 0] * (ref_w * 0.5) + H[2, 1] * (ref_h * 0.6) + H[2, 2]) < 0:
+            H = -H
+
         test_pts = np.array([
             [0, ref_h], [ref_w, ref_h], [ref_w / 2, ref_h],
-            [0, ref_h * 0.4], [ref_w, ref_h * 0.4], [ref_w / 2, ref_h * 0.4]
+            [0, ref_h * 0.45], [ref_w, ref_h * 0.45], [ref_w / 2, ref_h * 0.45]
         ], dtype=np.float32)
         w = H[2, 0] * test_pts[:, 0] + H[2, 1] * test_pts[:, 1] + H[2, 2]
         if (w <= 0.05).any():
             return False
 
-        corners = np.array([
-            [[0.0, 0.0]],
-            [[ref_w, 0.0]],
+        playfield = np.array([
+            [[0.0, ref_h * 0.40]],
+            [[ref_w, ref_h * 0.40]],
             [[ref_w, ref_h]],
             [[0.0, ref_h]]
         ], dtype=np.float32)
 
         try:
-            mapped = cv2.perspectiveTransform(corners, H).reshape(-1, 2)
+            mapped = cv2.perspectiveTransform(playfield, H).reshape(-1, 2)
         except Exception:
             return False
 
@@ -1497,10 +1632,12 @@ class ViewTransformer:
         x_min, x_max = mapped[:, 0].min(), mapped[:, 0].max()
         y_min, y_max = mapped[:, 1].min(), mapped[:, 1].max()
 
-        if x_min < -6000.0 or x_max > 18000.0 or y_min < -5000.0 or y_max > 12000.0:
+        if x_min < -15000.0 or x_max > 27000.0 or y_min < -10000.0 or y_max > 18000.0:
             return False
 
-        if (y_max - y_min) < 1000.0:
+        x_span = x_max - x_min
+        y_span = y_max - y_min
+        if y_span < 1500.0 or (x_span / max(y_span, 1.0)) > 6.5:
             return False
 
         quad = mapped.astype(np.float32)
@@ -1508,72 +1645,103 @@ class ViewTransformer:
             return False
 
         area = cv2.contourArea(quad)
-        if area < 3e6 or area > 1.8e8:
+        if area < 1e6 or area > 5e8:
             return False
 
         return True
 
     def smooth_homography(self, H_new: np.ndarray, ref_w: float = 1280.0, ref_h: float = 720.0) -> np.ndarray:
+        """
+        Smooth homographies via Euclidean blending of 4 playfield reference correspondences
+        instead of non-Euclidean matrix element averaging, and damp keypoint-set boundary jumps.
+        """
         if self._last_H is None:
             self._last_H = H_new
             return H_new
 
-        pts = np.array([
-            [[ref_w * 0.5, ref_h * 0.5]],
-            [[ref_w * 0.2, ref_h * 0.8]],
-            [[ref_w * 0.8, ref_h * 0.8]]
+        img_anchors = np.array([
+            [ref_w * 0.20, ref_h * 0.45],
+            [ref_w * 0.80, ref_h * 0.45],
+            [ref_w * 0.85, ref_h * 0.90],
+            [ref_w * 0.15, ref_h * 0.90],
         ], dtype=np.float32)
 
         try:
-            m_new = cv2.perspectiveTransform(pts, H_new).reshape(-1, 2)
-            m_old = cv2.perspectiveTransform(pts, self._last_H).reshape(-1, 2)
-            drift = np.linalg.norm(m_new - m_old, axis=1).max()
+            m_new = cv2.perspectiveTransform(img_anchors.reshape(-1, 1, 2), H_new).reshape(-1, 2)
+            m_old = cv2.perspectiveTransform(img_anchors.reshape(-1, 1, 2), self._last_H).reshape(-1, 2)
+            if not (np.isfinite(m_new).all() and np.isfinite(m_old).all()):
+                self._last_H = H_new
+                return H_new
+            drift = float(np.linalg.norm(m_new - m_old, axis=1).max())
         except Exception:
-            drift = 99999.0
-
-        if drift > 1500.0:
             self._last_H = H_new
             return H_new
 
-        alpha = 0.35
-        H_smoothed = alpha * H_new + (1.0 - alpha) * self._last_H
-        if abs(H_smoothed[2, 2]) > 1e-8:
-            H_smoothed = H_smoothed / H_smoothed[2, 2]
-        self._last_H = H_smoothed
-        return H_smoothed
+        # Large scene cut (>25m shift across playfield): snap immediately
+        if drift > 2500.0:
+            self._last_H = H_new
+            return H_new
 
-    def add_transformed_position_to_tracks(self, tracks: dict, kps_list: list, image_size=None):
+        # Adaptive alpha: smooth micro-jitter gently (0.25), track genuine per-frame camera pans
+        # responsively (0.55), and damp sudden single-frame keypoint-dropout shocks (>2.5m jump
+        # that isn't a >25m scene cut) strongly (0.20) so keypoint dropouts don't cause 300+ km/h spikes.
+        if drift < 60.0:
+            alpha = 0.25
+        elif drift <= 250.0:
+            alpha = 0.55
+        else:
+            alpha = 0.20
+        m_smooth = (alpha * m_new + (1.0 - alpha) * m_old).astype(np.float32)
+        try:
+            H_smoothed = cv2.getPerspectiveTransform(img_anchors, m_smooth)
+            if H_smoothed is not None and np.isfinite(H_smoothed).all() and abs(H_smoothed[2, 2]) > 1e-8:
+                H_smoothed = H_smoothed / H_smoothed[2, 2]
+                if self.is_homography_valid(H_smoothed, ref_w, ref_h):
+                    self._last_H = H_smoothed
+                    return H_smoothed
+        except Exception:
+            pass
+
+        # Safe fallback to direct damped blend
+        H_blend = alpha * H_new + (1.0 - alpha) * self._last_H
+        if abs(H_blend[2, 2]) > 1e-8:
+            H_blend = H_blend / H_blend[2, 2]
+        self._last_H = H_blend
+        return H_blend
+
+    def add_transformed_position_to_tracks(self, tracks: dict, kps_list: list, frame_w: float = None, frame_h: float = None, image_size=None):
         self.frame_homographies = [None] * len(kps_list or [])
         if not kps_list:
             return
 
-        # Estimate image frame resolution from available keypoints
-        max_px_x, max_px_y = 1280.0, 720.0
-        for kps in kps_list[:200]:
-            for pt in kps.values():
-                if pt[0] > max_px_x: max_px_x = pt[0]
-                if pt[1] > max_px_y: max_px_y = pt[1]
-        ref_w = 1920.0 if max_px_x > 1400.0 else 1280.0
-        ref_h = 1080.0 if max_px_y > 800.0 else 720.0
+        # Couple frame resolution to standard broadcast aspect ratio from keypoints & detections
         if image_size is not None:
             ref_w, ref_h = map(float, image_size)
+        elif frame_w is not None and frame_h is not None:
+            ref_w, ref_h = float(frame_w), float(frame_h)
+        else:
+            max_x = max((pt[0] for kps in kps_list[:200] for pt in kps.values()), default=0.0)
+            max_y = max((pt[1] for kps in kps_list[:200] for pt in kps.values()), default=0.0)
+            for f in tracks.get("players", [])[:100]:
+                for pdata in f.values():
+                    bbox = pdata.get("bbox")
+                    if bbox:
+                        if bbox[2] > max_x: max_x = bbox[2]
+                        if bbox[3] > max_y: max_y = bbox[3]
+            if max_x > 2500.0 or max_y > 1400.0:
+                ref_w, ref_h = 3840.0, 2160.0
+            elif max_x > 1280.0 or max_y > 720.0:
+                ref_w, ref_h = 1920.0, 1080.0
+            else:
+                ref_w, ref_h = 1280.0, 720.0
 
-        # Warmup: find first frame with a geometrically valid homography
-        if self._last_transformer is None:
-            for kps in kps_list:
-                src0, dst0 = [], []
-                for kid, pos in kps.items():
-                    target = self.SOCCANA_PITCH_COORDS.get(kid)
-                    if target is not None:
-                        src0.append(pos)
-                        dst0.append(target)
-                if len(src0) >= 4:
-                    H0 = self.compute_homography_ransac(src0, dst0)
-                    if H0 is not None and self.is_homography_valid(H0, ref_w, ref_h):
-                        self._last_H = H0
-                        self._last_transformer = RobustPitchTransformer(H0)
-                        break
+        # If caller pre-seeded _last_transformer externally without _last_valid_fnum,
+        # treat it as valid from frame 0 while still enforcing max_stale_frames.
+        if self._last_transformer is not None and getattr(self, "_last_valid_fnum", None) is None:
+            self._last_valid_fnum = 0
 
+        # Do NOT warmup from a distant future frame (which previously projected the entire
+        # beginning of an uncalibrated grassroots clip using a single late-video homography).
         for fnum, kps in enumerate(kps_list):
             src, dst = [], []
             for kid, pos in kps.items():
@@ -1590,6 +1758,7 @@ class ViewTransformer:
                 cached = self.homography_cache.get(src_arr) if (self.homography_cache is not None and self._last_transformer is not None) else None
                 if cached is not None:
                     transformer = self._last_transformer
+                    self._last_valid_fnum = fnum
                     calibrated_this_frame = True
                 else:
                     H_cand = self.compute_homography_ransac(src_arr, dst_arr)
@@ -1597,12 +1766,20 @@ class ViewTransformer:
                         H_smooth = self.smooth_homography(H_cand, ref_w, ref_h)
                         transformer = RobustPitchTransformer(H_smooth)
                         self._last_transformer = transformer
+                        self._last_valid_fnum = fnum
                         calibrated_this_frame = True
                         if self.homography_cache is not None:
                             self.homography_cache.put(src_arr, dst_arr, H_smooth, {"status": "VALID"})
 
-            if transformer is None:
-                transformer = self._last_transformer
+            is_stale_hold = False
+            if transformer is None and self._last_transformer is not None:
+                # Only hold over a recent homography briefly; never reuse a stale H
+                # indefinitely across camera pans (which causes 38 km/h ghost speeds).
+                last_valid = getattr(self, "_last_valid_fnum", None)
+                max_stale = getattr(self, "max_stale_frames", 15)
+                if last_valid is not None and (fnum - last_valid) <= max_stale:
+                    transformer = self._last_transformer
+                    is_stale_hold = (fnum - last_valid) > 5
 
             if transformer is None:
                 continue
@@ -1615,6 +1792,7 @@ class ViewTransformer:
             pos_targets = []
             pos_points = []
             for obj, otracks in tracks.items():
+                if obj not in ("players", "ball", "referees") or not isinstance(otracks, list): continue
                 if fnum >= len(otracks): continue
                 for info in otracks[fnum].values():
                     pos = info.get("position_adjusted") or info.get("position")
@@ -1630,6 +1808,9 @@ class ViewTransformer:
                             tx = float(pt[0]) * self.scale_factor
                             ty = float(pt[1]) * self.scale_factor
                             tx_c, ty_c = clamp_pitch_position(tx, ty)
+                            info["raw_pitch_position"]   = [tx, ty]
+                            info["on_pitch"]             = bool(-3.0 <= tx <= 123.0 and -3.0 <= ty <= 73.0)
+                            info["homography_stale"]     = is_stale_hold
                             info["position_transformed"] = [tx_c, ty_c]
                             info["position_minimap"]     = [tx_c * (self.minimap_scale / self.scale_factor),
                                                             ty_c * (self.minimap_scale / self.scale_factor)]
@@ -1642,6 +1823,9 @@ class ViewTransformer:
                             tx = t[0][0] * self.scale_factor
                             ty = t[0][1] * self.scale_factor
                             tx_c, ty_c = clamp_pitch_position(tx, ty)
+                            info["raw_pitch_position"]   = [tx, ty]
+                            info["on_pitch"]             = bool(-3.0 <= tx <= 123.0 and -3.0 <= ty <= 73.0)
+                            info["homography_stale"]     = is_stale_hold
                             info["position_transformed"] = [tx_c, ty_c]
                             info["position_minimap"]     = [tx_c * (self.minimap_scale / self.scale_factor),
                                                             ty_c * (self.minimap_scale / self.scale_factor)]
@@ -1654,7 +1838,7 @@ class ViewTransformer:
         WINDOW_FAST     = 5     # small window for fast-moving players
 
         for obj, otracks in tracks.items():
-            if obj in ("ball", "referees"): continue
+            if obj != "players": continue
             all_ids = set()
             for fd in otracks: all_ids.update(fd.keys())
 
@@ -1666,7 +1850,8 @@ class ViewTransformer:
                     mp = info.get("position_minimap",     [np.nan, np.nan]) if info else [np.nan, np.nan]
                     rows.append({"x": pt[0], "y": pt[1], "mx": mp[0], "my": mp[1]})
 
-                df = pd.DataFrame(rows).interpolate("linear").bfill().ffill()
+                # Only interpolate short interior gaps; never bfill/ffill across uncalibrated stretches.
+                df = pd.DataFrame(rows).interpolate("linear", limit=15, limit_area="inside")
 
                 # Compute per-frame speed (m/frame) from position_transformed deltas
                 dx = df["x"].diff().fillna(0)
@@ -1729,7 +1914,7 @@ class AccurateSpeedEstimator:
     def add_speed_and_distance_to_tracks(self, tracks: dict):
         total_dist = {}
         for obj, otracks in tracks.items():
-            if obj in ("ball","referees"): continue
+            if obj != "players": continue
             for fi in range(len(otracks)):
                 prev = max(0, fi - self.frame_window)
                 for tid, info in otracks[fi].items():
@@ -1960,12 +2145,43 @@ class SmartBallPossessionDetector:
         self._current             = None
         self._frames_stable       = 0
         self.ball_state           = "controlled"
+        self._last_confidence     = None
+
+        try:
+            from server.pipeline.dual_mode_possession_decoupler import DualModePossessionDecoupler
+            self.decoupler = DualModePossessionDecoupler(
+                fps=float(fps),
+                metric_control_dist_m=2.0,
+                image_control_ratio=0.55,
+                homography_ttl_frames=15,
+                turnover_debounce_frames=3,
+            )
+        except Exception:
+            self.decoupler = None
 
     def detect_possession(self, frame_num: int, players: dict,
                           ball_bbox: list, ball_history: list,
                           ball_transformed_pos: list = None) -> int:
-        if len(ball_bbox) != 4 or not players: return -1
-        ball_pos  = ((ball_bbox[0]+ball_bbox[2])/2, (ball_bbox[1]+ball_bbox[3])/2)
+        if not players: return -1
+        ball_pos  = ((ball_bbox[0]+ball_bbox[2])/2, (ball_bbox[1]+ball_bbox[3])/2) if len(ball_bbox) == 4 else None
+        has_valid_h = (ball_transformed_pos is not None and len(ball_transformed_pos) == 2)
+
+        # 优先使用双模解耦与尺度归一化引擎 (DualModePossessionDecoupler)
+        if getattr(self, "decoupler", None) is not None:
+            res = self.decoupler.update(
+                frame_idx=frame_num,
+                ball_pos=ball_pos,
+                players=players,
+                ball_transformed_pos=tuple(ball_transformed_pos) if has_valid_h else None,
+                has_valid_homography=has_valid_h,
+            )
+            self.ball_state = res["ball_state"]
+            self._last_confidence = res["confidence"]
+            pid = res["possessor_id"] if (res["ball_state"] == "controlled" and res["possessor_id"] is not None) else -1
+            return pid
+
+        if ball_pos is None: return -1
+
         ball_spd  = self._calc_ball_speed(ball_history)
         thr_fly   = 30 * self._res_scale
         thr_cont  = 15 * self._res_scale
@@ -1987,6 +2203,8 @@ class SmartBallPossessionDetector:
         return self._smooth(pid)
 
     def get_confidence(self) -> float:
+        if getattr(self, "_last_confidence", None) is not None:
+            return self._last_confidence
         if self._frames_stable < 3:    return 0.3
         if self.ball_state=="flying":  return 0.5
         if self.ball_state=="controlled": return 0.9
@@ -2005,37 +2223,40 @@ class SmartBallPossessionDetector:
     def _detect_controlled(self, ball_pos, history, players,
                            ball_transformed_pos=None):
         """
-        优先使用单应性变换后的真实米数距离（< 1.2m）判断控球，
-        不可用时退回到像素距离（bbox 高度 1.5 倍）。
+        优先使用单应性变换后的真实米数距离（< 2.5m）判断控球，
+        不可用时退回到基于球员身高的尺度归一化比例 (r = d_px / H_p <= 0.55)。
         """
-        best, best_s = -1, 0
         use_real = (ball_transformed_pos is not None
                     and len(ball_transformed_pos) == 2)
 
-        for pid, info in players.items():
-            if not info or "bbox" not in info: continue
-            b    = info["bbox"]
-            foot = ((b[0]+b[2])/2, b[3])
-
-            if use_real:
+        # 优先度 1：单应性真实物理距离评估
+        if use_real:
+            best_m, min_dist_m = -1, self._CONTROL_DIST_M
+            for pid, info in players.items():
+                if not info or "bbox" not in info: continue
                 pt = info.get("position_transformed")
                 if pt and len(pt) == 2:
-                    # 真实米数距离
                     dx = ball_transformed_pos[0] - pt[0]
                     dy = ball_transformed_pos[1] - pt[1]
-                    d_m = (dx*dx + dy*dy) ** 0.5
-                    if d_m > self._CONTROL_DIST_M: continue
-                    s = 100 / (d_m + 0.01)
-                    if s > best_s: best_s = s; best = pid
-                    continue  # 跳过像素回退
+                    d_m = (dx * dx + dy * dy) ** 0.5
+                    if d_m <= min_dist_m:
+                        min_dist_m = d_m
+                        best_m = pid
+            if best_m != -1:
+                return best_m
 
-            # 像素距离回退：阈值 = bbox 高度的 3 倍（宽松，不漏判）
-            bbox_h   = max(b[3] - b[1], 1)
-            max_dist = bbox_h * 3.0
+        # 优先度 2：图像像素距离回退（按球员身高尺度归一化比例闭环，杜绝 4K 宽幅和远近误判）
+        best, best_s = -1, 0.0
+        for pid, info in players.items():
+            if not info or "bbox" not in info: continue
+            b = info["bbox"]
+            foot = ((b[0] + b[2]) / 2, b[3])
+            bbox_h = max(b[3] - b[1], 1)
             d = measure_distance(ball_pos, foot)
-            if d > max_dist: continue
-            s = 100 / (d + 1)
-            if s > best_s: best_s = s; best = pid
+            ratio = d / bbox_h
+            if ratio > 0.55: continue
+            s = 100.0 / (d + 1.0)
+            if s > best_s: best_s, best = s, pid
         return best
 
     def _detect_flying(self, ball_pos, history, players):
@@ -2327,7 +2548,7 @@ def run_segment_detection(video_path: str, start_frame: int, end_frame: int,
             batch_l = det_local[i:i + batch_size]
             results = tracker.model.predict(
                 [chunk[j] for j in batch_l],
-                conf=PLAYER_CONF, iou=0.45,
+                conf=BASE_INFERENCE_CONF, iou=0.45,
                 verbose=False, half=True, imgsz=1280,
             )
             for res, local_idx in zip(results, batch_l):
