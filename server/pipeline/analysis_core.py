@@ -465,7 +465,19 @@ class Tracker:
         ball_candidates = []
         high_ball_records = []
         low_ball_records = []
-        from .ball_observation_provenance import detector_ball_record
+        try:
+            from .ball_observation_provenance import detector_ball_record
+        except ImportError:
+            def detector_ball_record(bbox, confidence, frame):
+                return {
+                    "bbox": [float(v) for v in bbox],
+                    "confidence": float(confidence),
+                    "source_frame": int(frame),
+                    "observation_source": "detector",
+                    "interpolated": False,
+                    "is_estimated": False,
+                    "match_ball_identity": "unverified",
+                }
         for k in range(len(ds)):
             if ds.class_id[k] == self.ball_id:
                 conf = float(ds.confidence[k])
@@ -574,12 +586,15 @@ class Tracker:
 
         # Retain all emitted candidates before winner selection. A verified boundary
         # supplies a separate ground-control pool; raw/airborne tracking is preserved.
-        from .ball_pitch_region import screen_ground_ball_candidates
-        boundaries = getattr(self, 'ball_pitch_boundaries', None) or {}
-        candidate_evidence = screen_ground_ball_candidates(
-            ball_candidates, boundaries.get(fidx),
-            source_sha256=getattr(self, 'source_sha256', ''), frame=fidx)
-        tracks.setdefault('ball_candidate_evidence', {})[fidx] = candidate_evidence
+        try:
+            from .ball_pitch_region import screen_ground_ball_candidates
+            boundaries = getattr(self, 'ball_pitch_boundaries', None) or {}
+            candidate_evidence = screen_ground_ball_candidates(
+                ball_candidates, boundaries.get(fidx),
+                source_sha256=getattr(self, 'source_sha256', ''), frame=fidx)
+            tracks.setdefault('ball_candidate_evidence', {})[fidx] = candidate_evidence
+        except ImportError:
+            pass
 
         # ByteTrack's second association pass needs low-confidence observations.
         # New identities still require PLAYER_CONF inside ByteTrack itself.
