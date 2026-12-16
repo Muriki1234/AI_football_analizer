@@ -29,8 +29,8 @@ class TestTrackerRefereeAndBallAccuracy(unittest.TestCase):
 
     def test_referee_overlap_suppressed_from_players(self):
         tracker = self._make_tracker()
-        tracks = {"players": [{} for _ in range(5)], "referees": [{} for _ in range(5)], "ball": [{} for _ in range(5)]}
-        # Frames 0 & 3 (2 consecutive detections so ByteTrack confirms track):
+        tracks = {"players": [{} for _ in range(9)], "referees": [{} for _ in range(9)], "ball": [{} for _ in range(9)]}
+        # Frames 0, 3, 6 (confirmed across both supervision 0.25.x and 0.30.x ByteTrack):
         # one real player at x=100, and one referee at x=400 that YOLO also emitted as a Player box
         ds = sv.Detections(
             xyxy=np.array([
@@ -43,10 +43,11 @@ class TestTrackerRefereeAndBallAccuracy(unittest.TestCase):
         )
         tracker._process_detections(ds, 0, tracks)
         tracker._process_detections(ds, 3, tracks)
+        tracker._process_detections(ds, 6, tracks)
         # Only 1 real player tracked, referee recorded separately
-        self.assertEqual(len(tracks["players"][3]), 1)
-        self.assertEqual(len(tracks["referees"][3]), 1)
-        kept_box = next(iter(tracks["players"][3].values()))["bbox"]
+        self.assertEqual(len(tracks["players"][6]), 1)
+        self.assertEqual(len(tracks["referees"][6]), 1)
+        kept_box = next(iter(tracks["players"][6].values()))["bbox"]
         self.assertLess(kept_box[0], 200.0)
 
     def test_dual_threshold_ball_hysteresis_and_anti_teleport(self):
