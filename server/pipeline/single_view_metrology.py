@@ -423,6 +423,13 @@ def apply_single_view_metrology_fallback(
                 if obj_key == "ball":
                     ball_projected += 1
 
+    # Stabilize 2D minimap ball coordinates against airborne horizon depth explosions & detector spikes
+    try:
+        from .ball_trajectory_physics_interpolator import stabilize_pitch_ball_trajectory
+        stabilize_pitch_ball_trajectory(tracks, fps=fps)
+    except Exception:
+        pass
+
     # 3. Compute camera-compensated metric trajectories per tracklet for accurate speed & distance
     # Collect pixel foot trajectories per track ID
     tid_obs: Dict[int, List[Tuple[int, float, float]]] = {}
@@ -489,4 +496,224 @@ def apply_single_view_metrology_fallback(
         "updated_points": updated_points,
         "ball_projected_frames": ball_projected,
         "metric_scale_factor": round(fit_scale, 3),
+        "_context": {
+            "calib": calib,
+            "per_frame_affine": per_frame_affine,
+            "cum_du_px": cum_du_px,
+            "x_med": x_med,
+            "z_med": z_med,
+            "fit_scale": fit_scale,
+            "fps": float(fps),
+        },
     }
+
+
+def _median_filter_1d(arr: np.ndarray, window: int = 5) -> np.ndarray:
+    n = len(arr)
+    half = window // 2
+    out = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        out[i] = float(np.median(arr[max(0, i - half):min(n, i + half + 1)]))
+    return out
+
+
+def project_target_kinematics_metrology(
+    tracked_bboxes: Dict[int, Sequence[float]],
+    metrology_info: Dict[str, Any],
+    match_ranges: Optional[Sequence[Tuple[int, int]]] = None,
+    fps: float = 30.0,
+) -> Tuple[Dict[int, Tuple[float, float]], Optional[Dict[str, Any]]]:
+    """
+    Directly project SAMURAI's continuous single-player `tracked_bboxes` {frame: (x, y, w, h)}
+    through Single-View Perspective Metrology + camera-pan compensation.
+
+    Avoids TWO grassroots failure modes:
+    1. Sparse noisy 29-keypoint homographies (<50% coverage) disabling speed & distance completely.
+    2. Nearest-YOLO-bbox matching (`_find_matched_player`) switching across overlapping players
+       and injecting fake 38 km/h sprint jumps.
+    """
+    ctx = (metrology_info or {}).get("_context")
+    if not ctx or not tracked_bboxes:
+        return {}, None
+
+    calib: MetrologyCalibration = ctx["calib"]
+    per_frame_affine: Dict[int, np.ndarray] = ctx["per_frame_affine"]
+    cum_du_px: np.ndarray = ctx["cum_du_px"]
+    x_med: float = ctx["x_med"]
+    z_med: float = ctx["z_med"]
+    fit_scale: float = ctx["fit_scale"]
+    fps_val = max(1.0, float(fps or ctx.get("fps") or 30.0))
+
+    # 1. Extract valid SAMURAI foot pixels (fx, fy)
+    raw_feet: List[Tuple[int, float, float]] = []
+    for fi in sorted(tracked_bboxes.keys()):
+        box = tracked_bboxes[fi]
+        if not box or len(box) != 4:
+            continue
+        x, y, w, h = map(float, box)
+        if w <= 2.0 or h <= 2.0 or not all(math.isfinite(v) for v in (x, y, w, h)):
+            continue
+        raw_feet.append((int(fi), x + w * 0.5, y + h))
+
+    if len(raw_feet) < 5:
+        return {}, None
+
+    # Pre-smooth SAMURAI foot pixels within contiguous runs (gap <= 3) using a 7-frame
+    # running median so 1-3px segmentation mask bottom-edge breathing does not get amplified
+    # by foreshortened depth scale mpp_y.
+    runs: List[List[Tuple[int, float, float]]] = [[raw_feet[0]]]
+    for item in raw_feet[1:]:
+        if item[0] - runs[-1][-1][0] <= 3:
+            runs[-1].append(item)
+        else:
+            runs.append([item])
+
+    smooth_feet: List[Tuple[int, float, float]] = []
+    for run in runs:
+        if len(run) >= 5:
+            fxs = _median_filter_1d(np.array([r[1] for r in run], dtype=np.float64), 7)
+            fys = _median_filter_1d(np.array([r[2] for r in run], dtype=np.float64), 7)
+            for (fi, _, _), sx, sy in zip(run, fxs, fys):
+                smooth_feet.append((fi, float(sx), float(sy)))
+        else:
+            smooth_feet.extend(run)
+
+    # 2. Build pan-compensated minimap/heatmap `target_positions` {frame: (px_m, py_m)}
+    kin_est = RobustKinematicSpeedEstimator(
+        fps=fps_val,
+        sg_window=11,
+        sg_poly=2,
+        deadband_kmh=1.8,
+        max_speed_kmh=36.0,
+        sprint_threshold_kmh=25.0,
+        max_accel_mps2=7.0,
+        vel_window_sec=0.28,
+    )
+
+    raw_pitch_pts: List[Tuple[int, float, float]] = []
+    n_cum = len(cum_du_px)
+    for fi, fx, fy in smooth_feet:
+        du = float(cum_du_px[fi]) if 0 <= fi < n_cum else (float(cum_du_px[-1]) if n_cum > 0 else 0.0)
+        xz = calib.image_to_ground_xz(fx - du, fy)
+        if xz is None:
+            continue
+        px_m = float(np.clip(52.5 + (xz[0] - x_med) * fit_scale, 1.0, 104.0))
+        py_m = float(np.clip(34.0 + (z_med - xz[1]) * fit_scale, 1.0, 67.0))
+        raw_pitch_pts.append((fi, px_m, py_m))
+
+    target_positions: Dict[int, Tuple[float, float]] = {}
+    if raw_pitch_pts:
+        f_arr = np.array([p[0] for p in raw_pitch_pts], dtype=np.int64)
+        xy_arr = np.array([[p[1], p[2]] for p in raw_pitch_pts], dtype=np.float64)
+        sm_xy = xy_arr.copy()
+        if len(raw_pitch_pts) >= kin_est.sg_window:
+            dt_s = np.maximum(1.0, np.diff(f_arr).astype(np.float64)) / fps_val
+            step_v_kmh = (np.hypot(np.diff(xy_arr[:, 0]), np.diff(xy_arr[:, 1])) / dt_s) * 3.6
+            breaks = np.flatnonzero((dt_s > 1.0) | (step_v_kmh > 45.0)) + 1
+            for s_i, e_i in zip(np.concatenate(([0], breaks)), np.concatenate((breaks, [len(raw_pitch_pts)]))):
+                if (e_i - s_i) >= kin_est.sg_window:
+                    sm_xy[s_i:e_i] = kin_est._smooth_array(xy_arr[s_i:e_i])
+        for (fi, _, _), (sx, sy) in zip(raw_pitch_pts, sm_xy):
+            target_positions[int(fi)] = (
+                round(float(np.clip(sx, 1.0, 104.0)), 2),
+                round(float(np.clip(sy, 1.0, 67.0)), 2),
+            )
+
+    # 3. Integrate camera-pan-compensated physical metric displacement per match range
+    from .target_player_continuous_kinematic_accumulator import TargetPlayerContinuousKinematicAccumulator
+
+    if not match_ranges:
+        max_f = smooth_feet[-1][0] + 1
+        match_ranges = [(0, max_f)]
+
+    acc = TargetPlayerContinuousKinematicAccumulator(fps=fps_val, reject_outliers=True)
+    tracked_in_ranges = 0
+    calibrated_in_ranges = 0
+    peak_kin_speed = 0.0
+
+    for rng_start, rng_end in match_ranges:
+        sub_feet = [(fi, fx, fy) for fi, fx, fy in smooth_feet if rng_start <= fi < rng_end]
+        tracked_in_ranges += sum(1 for fi in tracked_bboxes if rng_start <= fi < rng_end)
+        if len(sub_feet) < 2:
+            continue
+
+        rel_pos: Dict[int, Tuple[float, float]] = {sub_feet[0][0]: (0.0, 0.0)}
+        cx_m, cy_m = 0.0, 0.0
+        for (f_prev, x_prev, y_prev), (f_curr, x_curr, y_curr) in zip(sub_feet, sub_feet[1:]):
+            gap = f_curr - f_prev
+            if gap <= 0 or gap > int(round(fps_val * 1.5)):
+                rel_pos[f_curr] = (cx_m, cy_m)
+                continue
+            px_pred, py_pred = x_prev, y_prev
+            for fk in range(f_prev + 1, f_curr + 1):
+                M_k = per_frame_affine.get(fk)
+                if M_k is not None:
+                    nx = M_k[0, 0] * px_pred + M_k[0, 1] * py_pred + M_k[0, 2]
+                    ny = M_k[1, 0] * px_pred + M_k[1, 1] * py_pred + M_k[1, 2]
+                    px_pred, py_pred = nx, ny
+            dx_m = (x_curr - px_pred) * calib.mpp_x(0.5 * (y_prev + y_curr))
+            dy_m = (y_curr - py_pred) * calib.mpp_y(0.5 * (y_prev + y_curr))
+            cx_m += dx_m
+            cy_m += dy_m
+            rel_pos[f_curr] = (cx_m, cy_m)
+
+        # Smooth continuous trajectory segments with Savitzky-Golay before feeding accumulator
+        f_sub = sorted(rel_pos.keys())
+        xy_sub = np.array([rel_pos[f] for f in f_sub], dtype=np.float64)
+        if len(f_sub) >= kin_est.sg_window:
+            dt_sub = np.maximum(1.0, np.diff(np.array(f_sub, dtype=np.float64))) / fps_val
+            v_sub = (np.hypot(np.diff(xy_sub[:, 0]), np.diff(xy_sub[:, 1])) / dt_sub) * 3.6
+            brks = np.flatnonzero((dt_sub > 1.5) | (v_sub > 42.0)) + 1
+            for s_i, e_i in zip(np.concatenate(([0], brks)), np.concatenate((brks, [len(f_sub)]))):
+                if (e_i - s_i) >= kin_est.sg_window:
+                    xy_sub[s_i:e_i] = kin_est._smooth_array(xy_sub[s_i:e_i])
+
+        sm_rel = {f_sub[idx]: (float(xy_sub[idx, 0]), float(xy_sub[idx, 1])) for idx in range(len(f_sub))}
+        kin_res = kin_est.compute_player_kinematics(sm_rel)
+        for m_val in kin_res.values():
+            if m_val.get("speed") is not None and m_val.get("speed_rejected") is None:
+                peak_kin_speed = max(peak_kin_speed, float(m_val["speed"]))
+
+        for idx, fi in enumerate(f_sub):
+            calibrated_in_ranges += 1
+            acc.add_point(
+                frame_idx=fi,
+                timestamp_s=fi / fps_val,
+                x_m=float(xy_sub[idx, 0]),
+                y_m=float(xy_sub[idx, 1]),
+            )
+
+    k_sum = acc.get_summary()
+    valid_steps = sum(not p.is_gap and not p.is_clamped for p in acc.history[1:])
+    if valid_steps < 5:
+        return target_positions, None
+
+    coverage = calibrated_in_ranges / float(max(1, tracked_in_ranges))
+    max_spd = round(min(float(k_sum["max_speed_kmh"]), peak_kin_speed if peak_kin_speed > 0 else float(k_sum["max_speed_kmh"])), 1)
+    summary = {
+        "kinematics_source": "samurai_single_view_metrology",
+        "speed_calibration_engine": "single_view_perspective_metrology",
+        "calibration_tier": "REDUCED_ACCURACY",
+        "tracked_frames": tracked_in_ranges,
+        "calibrated_target_frames": calibrated_in_ranges,
+        "pitch_coordinate_coverage_pct": round(coverage * 100.0, 1),
+        "speed_samples": valid_steps,
+        "speed_rejected_count": acc.velocity_clamped_count,
+        "total_distance_m": round(float(k_sum["total_distance_m"]), 1),
+        "avg_speed_kmh": round(float(k_sum["fifa_avg_speed_kmh"]), 1),
+        "max_speed_kmh": max_spd,
+        "sprint_count": int(k_sum["sprint_count"]),
+        "speed_reliability": "approx",
+        "speed_telemetry": {
+            "fifa_avg_speed_kmh": k_sum["fifa_avg_speed_kmh"],
+            "active_moving_avg_speed_kmh": k_sum["active_moving_avg_speed_kmh"],
+            "speed_zones_m": k_sum["speed_zones_m"],
+            "speed_zones_pct": k_sum["speed_zones_pct"],
+            "sprint_count": k_sum["sprint_count"],
+            "reliability_score": k_sum["reliability_score"],
+        },
+        "max_speed_unavailable_reason": None,
+        "distance_unavailable_reason": None,
+        "sprints_unavailable_reason": None,
+    }
+    return target_positions, summary

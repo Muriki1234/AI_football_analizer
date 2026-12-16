@@ -398,7 +398,7 @@ def interpolate_ball_positions_spline(ball_positions: list) -> list:
     - Interpolates parabolic ballistic flight curves across dropouts
     """
     from .ball_trajectory_physics_interpolator import BallTrajectoryPhysicsInterpolator
-    return BallTrajectoryPhysicsInterpolator(max_dropout_gap=8).interpolate_ball_trajectory(
+    return BallTrajectoryPhysicsInterpolator(max_dropout_gap=9).interpolate_ball_trajectory(
         ball_positions, len(ball_positions))
 
 
@@ -463,6 +463,7 @@ class Tracker:
 
         # 球：收集全部候选，双阈值时空门控 + 瞬移二次确认，消除孤立误检并提升弱模糊球检出率
         ball_candidates = []
+        valid_ball_candidates = []
         high_ball_records = []
         low_ball_records = []
         try:
@@ -492,10 +493,13 @@ class Tracker:
                 # Reject elongated or oversized non-ball artifacts (banners, shoes, torso fragments)
                 if not (0.40 <= aspect <= 2.50) or max(bw, bh) > 120.0:
                     continue
+                valid_ball_candidates.append(rec)
                 if conf >= BALL_CONF:
                     high_ball_records.append((conf, box, rec))
                 elif conf >= BALL_CONFIRM_CONF:
                     low_ball_records.append((conf, box, rec))
+
+        tracks.setdefault("raw_ball_candidates", {})[fidx] = valid_ball_candidates
 
         last_ball_state = getattr(self, "_last_ball_state", None)
         pending_ball_state = getattr(self, "_pending_ball_state", None)
@@ -541,20 +545,22 @@ class Tracker:
         if chosen_box is not None and chosen_rec is not None:
             cand_cx = float((chosen_box[0] + chosen_box[2]) * 0.5)
             cand_cy = float((chosen_box[1] + chosen_box[3]) * 0.5)
+            cand_conf = float(chosen_rec.get("confidence", 0.0))
             accept_ball = True
             if last_ball_state is not None:
                 last_f, last_cx, last_cy = last_ball_state
                 gap = fidx - last_f
-                if 1 <= gap <= 15:
+                if 1 <= gap <= 60:
                     jump_dist = math.hypot(cand_cx - last_cx, cand_cy - last_cy)
-                    max_direct_jump = max(240.0, 55.0 * gap)
-                    if jump_dist > max_direct_jump:
+                    max_direct_jump = max(220.0, 46.0 * min(gap, 12))
+                    # After long gaps (>18 frames), allow immediate re-acquisition if high confidence (>=0.52)
+                    if jump_dist > max_direct_jump and not (gap > 18 and cand_conf >= 0.52):
                         # Potential single-frame false-positive teleport: require 2-frame confirmation
                         confirmed_reacq = False
                         if pending_ball_state is not None:
                             pf, pcx, pcy = pending_ball_state
                             pgap = fidx - pf
-                            if 1 <= pgap <= 15 and math.hypot(cand_cx - pcx, cand_cy - pcy) <= max(160.0, 50.0 * pgap):
+                            if 1 <= pgap <= 15 and math.hypot(cand_cx - pcx, cand_cy - pcy) <= max(160.0, 46.0 * pgap):
                                 confirmed_reacq = True
                         if confirmed_reacq:
                             self._pending_ball_state = None
@@ -594,7 +600,12 @@ class Tracker:
                 source_sha256=getattr(self, 'source_sha256', ''), frame=fidx)
             tracks.setdefault('ball_candidate_evidence', {})[fidx] = candidate_evidence
         except ImportError:
-            pass
+            tracks.setdefault('ball_candidate_evidence', {})[fidx] = dict(
+                candidates=list(ball_candidates),
+                ground_candidate_indices=[],
+                selected_match_ball_index=None,
+                reason='unscreened_candidates',
+            )
 
         # ByteTrack's second association pass needs low-confidence observations.
         # New identities still require PLAYER_CONF inside ByteTrack itself.
@@ -677,11 +688,22 @@ class Tracker:
                 tracks[obj], total_frames,
                 max_gap_frames=max(1, 2 * YOLO_DETECTION_STRIDE))
 
-        # 3. Ball Trajectory Ballistic Interpolation & Outlier Filtering
+        # 3. Global Multi-Hypothesis Ball Resolution + Ballistic Interpolation & Outlier Filtering
         try:
-            from .ball_trajectory_physics_interpolator import BallTrajectoryPhysicsInterpolator
-            ball_interp = BallTrajectoryPhysicsInterpolator(max_dropout_gap=8)
+            from .ball_trajectory_physics_interpolator import (
+                BallTrajectoryPhysicsInterpolator,
+                resolve_global_ball_trajectory,
+            )
+            raw_cands = tracks.get("raw_ball_candidates")
+            if raw_cands:
+                resolved = resolve_global_ball_trajectory(
+                    raw_cands, total_frames, players_tracks=tracks.get("players")
+                )
+                if any(resolved):
+                    tracks["ball"] = resolved
+            ball_interp = BallTrajectoryPhysicsInterpolator(max_dropout_gap=9)
             tracks["ball"] = ball_interp.interpolate_ball_trajectory(tracks["ball"], total_frames)
+            tracks.pop("raw_ball_candidates", None)
         except Exception:
             pass
 
@@ -1910,6 +1932,13 @@ class ViewTransformer:
                     if tid in otracks[i] and not np.isnan(arr_x[i]):
                         otracks[i][tid]["position_transformed"] = [float(arr_x[i]),  float(arr_y[i])]
                         otracks[i][tid]["position_minimap"]     = [float(arr_mx[i]), float(arr_my[i])]
+
+        # Also stabilize 2D pitch/minimap ball coordinates against homography spikes & airborne lobs
+        try:
+            from .ball_trajectory_physics_interpolator import stabilize_pitch_ball_trajectory
+            stabilize_pitch_ball_trajectory(tracks)
+        except Exception:
+            pass
 
 
 # ═══════════════════════════════════════════════════════════════════════

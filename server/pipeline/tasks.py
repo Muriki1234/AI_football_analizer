@@ -1702,12 +1702,64 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
         sm.update_status(session_id, "analyzing", progress=92, stage="computing_summary")
         print(f"[INFO] Computing summary for session {session_id}…")
         _t = _time.perf_counter()
-        from .samurai_kinematics import project_target_positions
+        from .samurai_kinematics import project_target_positions, target_motion_summary
         target_positions = project_target_positions(tracked_bboxes, target_homographies)
+        _metrology_target_summary = None
+        _use_metrology_target = False
+        if _metrology_info.get("applied") and tracked_bboxes:
+            _tgt_cov = len(target_positions) / float(max(1, len(tracked_bboxes)))
+            _match_rngs = (
+                [(s["start_frame"], s["end_frame"]) for s in segments if s["type"] in _MATCH_SEGMENT_TYPES]
+                if (segments and any(s["type"] in _MATCH_SEGMENT_TYPES for s in segments))
+                else [(0, total)]
+            )
+            _homog_valid = False
+            if _tgt_cov >= 0.50:
+                _probe_sum = target_motion_summary(tracked_bboxes, target_positions, _match_rngs, fps)
+                _homog_valid = _probe_sum.get("total_distance_m") is not None
+            if not _homog_valid:
+                from .single_view_metrology import project_target_kinematics_metrology
+                _met_pos, _met_sum = project_target_kinematics_metrology(
+                    tracked_bboxes, _metrology_info, match_ranges=_match_rngs, fps=fps
+                )
+                if _met_sum is not None:
+                    print(
+                        f"[INFO] Target homography coverage {_tgt_cov*100:.1f}% insufficient/unstable — "
+                        f"using SAMURAI single-view metrology kinematics "
+                        f"(dist={_met_sum['total_distance_m']}m, max={_met_sum['max_speed_kmh']}km/h)"
+                    )
+                    target_positions = _met_pos
+                    _metrology_target_summary = _met_sum
+                    _use_metrology_target = True
+                elif _tgt_cov < 0.50:
+                    target_positions = None
+
         player_summary = _compute_player_summary(
             tracks, tracked_bboxes, team_control, fps=fps, segments=segments,
-            team_colors=team_assigner.team_colors, target_positions=target_positions)
-        if _metrology_info.get("applied") and isinstance(player_summary, dict):
+            team_colors=team_assigner.team_colors,
+            target_positions=None if _use_metrology_target else target_positions,
+        )
+        if _use_metrology_target and _metrology_target_summary and isinstance(player_summary, dict):
+            player_summary.update(_metrology_target_summary)
+            player_summary.pop("analytics_contract", None)
+            if player_summary.get("by_segment"):
+                from .single_view_metrology import project_target_kinematics_metrology
+                _seg_idx = 0
+                for _seg in (segments or []):
+                    if _seg["type"] not in _MATCH_SEGMENT_TYPES:
+                        continue
+                    if _seg_idx < len(player_summary["by_segment"]):
+                        _, _seg_met = project_target_kinematics_metrology(
+                            tracked_bboxes,
+                            _metrology_info,
+                            match_ranges=[(_seg["start_frame"], _seg["end_frame"])],
+                            fps=fps,
+                        )
+                        if _seg_met is not None:
+                            player_summary["by_segment"][_seg_idx].update(_seg_met)
+                            player_summary["by_segment"][_seg_idx].pop("analytics_contract", None)
+                    _seg_idx += 1
+        elif _metrology_info.get("applied") and isinstance(player_summary, dict):
             player_summary["speed_calibration_engine"] = "single_view_perspective_metrology"
             player_summary["calibration_tier"] = "REDUCED_ACCURACY"
         _bench("compute_summary", _t)

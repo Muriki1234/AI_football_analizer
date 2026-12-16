@@ -227,21 +227,15 @@ export default function DataAnalysisPanel({ playerSummary }) {
                 <StatRow icon={<HiArrowPath />} label={t('dashboard.analytics.switches')} value={overall.possession_switches ?? '-'} />
                 <StatRow icon={<HiForward />} label={t('dashboard.analytics.sprints')} value={isSprintsBlocked ? '-' : (overall.sprint_count ?? overall.speed_telemetry?.sprint_count ?? '-')} sub={sprintsSub} />
             </div>
-            {overall.max_speed_unavailable_reason && (
-                <p className="drawer__note" style={{ color: '#f87171', borderLeft: '3px solid #ef4444', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <HiInformationCircle /> {overall.max_speed_unavailable_reason}
+            {[...new Set([
+                overall.max_speed_unavailable_reason,
+                overall.sprints_unavailable_reason,
+                overall.distance_unavailable_reason,
+            ].filter(Boolean))].map((reason, idx) => (
+                <p key={idx} className="drawer__note" style={{ color: '#f87171', borderLeft: '3px solid #ef4444', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <HiInformationCircle /> {reason}
                 </p>
-            )}
-            {overall.sprints_unavailable_reason && (
-                <p className="drawer__note" style={{ color: '#f87171', borderLeft: '3px solid #ef4444', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <HiInformationCircle /> {overall.sprints_unavailable_reason}
-                </p>
-            )}
-            {overall.distance_unavailable_reason && (
-                <p className="drawer__note" style={{ color: '#f87171', borderLeft: '3px solid #ef4444', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <HiInformationCircle /> {overall.distance_unavailable_reason}
-                </p>
-            )}
+            ))}
             {isDistanceTruncated && !overall.distance_unavailable_reason && (
                 <p className="drawer__note" style={{ color: '#fbbf24', borderLeft: '3px solid #f59e0b', display: 'flex', alignItems: 'center', gap: '6px' }}>
                     <HiInformationCircle /> {language === 'zh' ? `全场跑动数值偏低（当前仅记录到 ${totalDist}m），可能受低活动量或局部中断影响，已降级标注。` : `Low recorded distance (${totalDist}m), potentially due to low activity or occlusions.`}

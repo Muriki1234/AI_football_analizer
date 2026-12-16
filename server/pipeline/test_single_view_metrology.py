@@ -114,6 +114,33 @@ class TestSingleViewMetrology(unittest.TestCase):
         self.assertFalse(res_15["applied"])
         self.assertEqual(res_15["reason"], "homography_sufficient")
 
+    def test_samurai_target_kinematics_metrology_rescues_uncalibrated_clip(self):
+        from server.pipeline.single_view_metrology import project_target_kinematics_metrology
+
+        tracks, cam_steps = self._build_synthetic_scene(n_frames=80, cam_pan_x_per_frame=2.5)
+        met = apply_single_view_metrology_fallback(
+            tracks, fps=25.0, frame_w=1920, frame_h=1080, camera_steps=cam_steps, cam_stride=3,
+        )
+        self.assertTrue(met["applied"])
+
+        # Extract player 2's boxes as SAMURAI (x, y, w, h) continuous target trajectory (5 m/s = 18 km/h for 3.16s = 15.8m)
+        samurai_bboxes = {}
+        for fi, row in enumerate(tracks["players"]):
+            bb = row[2]["bbox"]
+            samurai_bboxes[fi] = (bb[0], bb[1], bb[2] - bb[0], bb[3] - bb[1])
+
+        t_pos, t_sum = project_target_kinematics_metrology(
+            samurai_bboxes, met, match_ranges=[(0, 80)], fps=25.0
+        )
+        self.assertEqual(len(t_pos), 80)
+        self.assertIsNotNone(t_sum)
+        self.assertEqual(t_sum["kinematics_source"], "samurai_single_view_metrology")
+        self.assertEqual(t_sum["calibration_tier"], "REDUCED_ACCURACY")
+        self.assertIsNone(t_sum["max_speed_unavailable_reason"])
+        self.assertIsNone(t_sum["distance_unavailable_reason"])
+        self.assertAlmostEqual(t_sum["total_distance_m"], 15.8, delta=2.5)
+        self.assertAlmostEqual(t_sum["max_speed_kmh"], 18.0, delta=2.5)
+
 
 if __name__ == "__main__":
     unittest.main()
