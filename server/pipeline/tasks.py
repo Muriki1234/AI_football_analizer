@@ -27,6 +27,7 @@ import logging
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -4578,6 +4579,11 @@ _CUDA_DECODE_AVAILABLE = _probe_cuda_decode() and (
 )
 print(f"[DECODE] CUDA hwaccel available: {_CUDA_DECODE_AVAILABLE} "
       f"(WORKER_MODE={os.environ.get('WORKER_MODE', 'gpu')})", flush=True)
+
+
+def _h264_encode_args() -> list[str]:
+    """Return FFmpeg H.264 output encoding flags compatible with both CPU and GPU pools."""
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"]
 
 
 def _render_gemini_video(video_path: str, bboxes_dict: dict,

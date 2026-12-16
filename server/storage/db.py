@@ -5,6 +5,7 @@ import uuid
 import threading
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from typing import Any
 try:
     from supabase import create_client, Client
 except ImportError:
