@@ -1,76 +1,176 @@
-const landmarks = [[0,37.66],[0,30.34],[105,30.34],[105,37.66],[52.5,24.85],[52.5,43.15]];
+export const LANDMARKS = [
+    [0, 37.66],     // 1: Left goal · near post base
+    [0, 30.34],     // 2: Left goal · far post base
+    [105, 30.34],   // 3: Right goal · far post base
+    [105, 37.66],   // 4: Right goal · near post base
+    [52.5, 24.85],  // 5: Halfway × center circle · far
+    [52.5, 43.15],  // 6: Halfway × center circle · near
+    [16.5, 13.84],  // 7: Left penalty area corner · far
+    [16.5, 54.16],  // 8: Left penalty area corner · near
+    [88.5, 13.84],  // 9: Right penalty area corner · far
+    [88.5, 54.16],  // 10: Right penalty area corner · near
+];
+
+export const MIN_CALIBRATION_POINTS = 8;
+
 function project(matrix, x, y) {
-    const z = matrix[6]*x + matrix[7]*y + matrix[8];
-    return [(matrix[0]*x + matrix[1]*y + matrix[2])/z, (matrix[3]*x + matrix[4]*y + matrix[5])/z];
+    const z = matrix[6] * x + matrix[7] * y + matrix[8];
+    return [(matrix[0] * x + matrix[1] * y + matrix[2]) / z, (matrix[3] * x + matrix[4] * y + matrix[5]) / z];
 }
 
-export function fitPanorama(panorama, points) {
-    if (points.length !== landmarks.length) return null;
+export function fitPanorama(panorama, points, minPoints = 6) {
+    if (!panorama || !Array.isArray(points)) return null;
+
+    // Support sparse 10-slot arrays (with null for skipped landmarks) as well as dense 6..10 arrays
+    const pairs = [];
+    for (let k = 0; k < Math.min(points.length, LANDMARKS.length); k++) {
+        const pt = points[k];
+        if (Array.isArray(pt) && pt.length === 2 && Number.isFinite(pt[0]) && Number.isFinite(pt[1])) {
+            pairs.push({ point: pt, world: [LANDMARKS[k][0] / 105, LANDMARKS[k][1] / 68] });
+        }
+    }
+    const required = Math.max(6, Math.min(minPoints, LANDMARKS.length));
+    if (pairs.length < required) return null;
+
     const { floor, focal, principal } = panorama;
-    const inputs = points.map(([x, y]) => {
+    const inputs = pairs.map(({ point: [x, y] }) => {
         const theta = (x + floor[0]) / focal;
-        return [(focal * Math.tan(theta) + principal[0]) / 960,
-            ((y + floor[1]) / Math.cos(theta) + principal[1]) / 960];
+        return [
+            (focal * Math.tan(theta) + principal[0]) / 960,
+            ((y + floor[1]) / Math.cos(theta) + principal[1]) / 960,
+        ];
     });
-    const world = landmarks.map(([x, y]) => [x / 105, y / 68]);
+    const world = pairs.map((p) => p.world);
+
     const normal = Array.from({ length: 8 }, () => Array(9).fill(0));
     world.forEach(([x, y], k) => {
         const [u, v] = inputs[k];
-        for (const row of [[x,y,1,0,0,0,-u*x,-u*y,u], [0,0,0,x,y,1,-v*x,-v*y,v]]) {
-            for (let i = 0; i < 8; i++) for (let j = 0; j < 9; j++) normal[i][j] += row[i]*row[j];
+        for (const row of [[x, y, 1, 0, 0, 0, -u * x, -u * y, u], [0, 0, 0, x, y, 1, -v * x, -v * y, v]]) {
+            for (let i = 0; i < 8; i++) {
+                for (let j = 0; j < 9; j++) normal[i][j] += row[i] * row[j];
+            }
         }
     });
+
     for (let i = 0; i < 8; i++) {
         let pivot = i;
-        for (let j = i+1; j < 8; j++) if (Math.abs(normal[j][i]) > Math.abs(normal[pivot][i])) pivot = j;
+        for (let j = i + 1; j < 8; j++) {
+            if (Math.abs(normal[j][i]) > Math.abs(normal[pivot][i])) pivot = j;
+        }
         [normal[i], normal[pivot]] = [normal[pivot], normal[i]];
         const diagonal = normal[i][i];
         if (!Number.isFinite(diagonal) || Math.abs(diagonal) < 1e-10) return null;
-        normal[i] = normal[i].map(value => value / diagonal);
+        normal[i] = normal[i].map((value) => value / diagonal);
         for (let j = 0; j < 8; j++) {
             if (j === i) continue;
             const fraction = normal[j][i];
             normal[j] = normal[j].map((value, k) => value - fraction * normal[i][k]);
         }
     }
-    const forward = [...normal.map(row => row[8]), 1];
-    const [a,b,c,d,e,f,g,h,i] = forward;
-    const inverse = [e*i-f*h,c*h-b*i,b*f-c*e,f*g-d*i,a*i-c*g,c*d-a*f,d*h-e*g,b*g-a*h,a*e-b*d];
-    const determinant = forward[0]*inverse[0] + forward[1]*inverse[3] + forward[2]*inverse[6];
-    const residual = Math.max(...world.map(([x, y], k) => {
+
+    const forward = [...normal.map((row) => row[8]), 1];
+    const [a, b, c, d, e, f, g, h, i] = forward;
+    const inverse = [
+        e * i - f * h, c * h - b * i, b * f - c * e,
+        f * g - d * i, a * i - c * g, c * d - a * f,
+        d * h - e * g, b * g - a * h, a * e - b * d,
+    ];
+    const determinant = forward[0] * inverse[0] + forward[1] * inverse[3] + forward[2] * inverse[6];
+    const errs = world.map(([x, y], k) => {
         const [u, v] = project(forward, x, y);
-        return 960 * Math.hypot(u-inputs[k][0], v-inputs[k][1]);
-    }));
-    const depth = world.map(([x, y]) => 1 + g*x + h*y);
-    if (!Number.isFinite(residual) || residual > 12 || Math.min(...depth) <= 0.02 * Math.max(...depth)
-        || !Number.isFinite(determinant) || Math.abs(determinant) < 1e-9) return null;
-    return { forward, inverse };
+        return 960 * Math.hypot(u - inputs[k][0], v - inputs[k][1]);
+    });
+    const maxResidual = Math.max(...errs);
+    const rmsResidual = Math.sqrt(errs.reduce((acc, val) => acc + val * val, 0) / errs.length);
+    // Allow slightly wider single-point lens-distortion margin (20px max, 12px RMS) when 8-10 wide landmarks are used
+    const maxAllowed = pairs.length >= 8 ? 22 : 12;
+    const allCornersDepth = [[0, 0], [1, 0], [1, 1], [0, 1], ...world].map(([x, y]) => 1 + g * x + h * y);
+    if (
+        !Number.isFinite(maxResidual)
+        || maxResidual > maxAllowed
+        || rmsResidual > 12.5
+        || Math.min(...allCornersDepth) <= 0.02 * Math.max(...allCornersDepth)
+        || !Number.isFinite(determinant)
+        || Math.abs(determinant) < 1e-9
+    ) {
+        return null;
+    }
+    return { forward, inverse, pointCount: pairs.length, rmsPx: Number(rmsResidual.toFixed(2)) };
+}
+
+function sampleSegment(x0, y0, x1, y1, steps = 24) {
+    return Array.from({ length: steps + 1 }, (_, k) => {
+        const t = k / steps;
+        return [x0 + (x1 - x0) * t, y0 + (y1 - y0) * t];
+    });
 }
 
 export function calibrationLines(panorama, fit) {
     const { focal, principal, floor, panoramaSize } = panorama;
     const toDisplay = ([x, y]) => {
-        const [u, v] = project(fit.forward, x, y).map(value => value * 960);
+        const [u, v] = project(fit.forward, x, y).map((value) => value * 960);
         const dx = u - principal[0];
-        return [focal * Math.atan(dx / focal) - floor[0],
-            focal * (v - principal[1]) / Math.hypot(dx, focal) - floor[1]];
+        return [
+            focal * Math.atan(dx / focal) - floor[0],
+            (focal * (v - principal[1])) / Math.hypot(dx, focal) - floor[1],
+        ];
     };
     const circle = Array.from({ length: 73 }, (_, i) => {
-        const theta = i * Math.PI / 36;
-        return [0.5 + Math.cos(theta) * 9.15 / 105, 0.5 + Math.sin(theta) * 9.15 / 68];
+        const theta = (i * Math.PI) / 36;
+        return [0.5 + (Math.cos(theta) * 9.15) / 105, 0.5 + (Math.sin(theta) * 9.15) / 68];
     });
-    const halfway = Array.from({ length: 33 }, (_, i) => [0.5, 0.25 + i / 64]);
-    return [circle, halfway].map(line => line.map(toDisplay)
-        .map(([x,y]) => `${Math.max(-panoramaSize[0], Math.min(x, panoramaSize[0]*2))},${y}`).join(' '));
+    const halfway = sampleSegment(0.5, 0.0, 0.5, 1.0, 32);
+    const outerBoundary = [
+        ...sampleSegment(0, 0, 1, 0, 28),
+        ...sampleSegment(1, 0, 1, 1, 20),
+        ...sampleSegment(1, 1, 0, 1, 28),
+        ...sampleSegment(0, 1, 0, 0, 20),
+    ];
+    const py0 = 13.84 / 68;
+    const py1 = 54.16 / 68;
+    const pxL = 16.5 / 105;
+    const pxR = 88.5 / 105;
+    const leftPenaltyBox = [
+        ...sampleSegment(0, py0, pxL, py0, 14),
+        ...sampleSegment(pxL, py0, pxL, py1, 20),
+        ...sampleSegment(pxL, py1, 0, py1, 14),
+    ];
+    const rightPenaltyBox = [
+        ...sampleSegment(1, py0, pxR, py0, 14),
+        ...sampleSegment(pxR, py0, pxR, py1, 20),
+        ...sampleSegment(pxR, py1, 1, py1, 14),
+    ];
+
+    return [circle, halfway, outerBoundary, leftPenaltyBox, rightPenaltyBox].map((line) =>
+        line
+            .map(toDisplay)
+            .map(([x, y]) => `${Math.max(-panoramaSize[0], Math.min(x, panoramaSize[0] * 2))},${y}`)
+            .join(' '),
+    );
 }
 
 export function panoramaPositions(panorama, index, calibration, pitch) {
     if (!calibration || !panorama?.frames?.[index]?.length) return null;
     const { forward, inverse } = calibration;
-    const positions = panorama.frames[index].flatMap(dot => {
-        const [x, y] = project(inverse, dot.x/960, dot.y/960);
-        if (!Number.isFinite(x+y) || x<0 || x>1 || y<0 || y>1 || 1+forward[6]*x+forward[7]*y <= 0.02) return [];
-        return [{ ...dot, x: x*pitch.length, y: y*pitch.width }];
+    const positions = panorama.frames[index].flatMap((dot) => {
+        const [x, y] = project(inverse, dot.x / 960, dot.y / 960);
+        if (!Number.isFinite(x + y) || x < -0.04 || x > 1.04 || y < -0.04 || y > 1.04 || 1 + forward[6] * x + forward[7] * y <= 0.02) {
+            return [];
+        }
+        const cx = Math.max(0, Math.min(1, x));
+        const cy = Math.max(0, Math.min(1, y));
+        return [{ ...dot, x: cx * pitch.length, y: cy * pitch.width }];
     });
     return positions.length ? positions : null;
+}
+
+export function panoramaBallPosition(panorama, index, calibration, pitch) {
+    const ballDot = panorama?.ball?.[index];
+    if (!calibration || !ballDot || !Number.isFinite(ballDot.x) || !Number.isFinite(ballDot.y)) return null;
+    const { forward, inverse } = calibration;
+    const [x, y] = project(inverse, ballDot.x / 960, ballDot.y / 960);
+    if (!Number.isFinite(x + y) || x < -0.06 || x > 1.06 || y < -0.06 || y > 1.06 || 1 + forward[6] * x + forward[7] * y <= 0.02) {
+        return null;
+    }
+    return [Math.max(0, Math.min(1, x)) * pitch.length, Math.max(0, Math.min(1, y)) * pitch.width];
 }

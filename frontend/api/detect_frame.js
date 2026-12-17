@@ -11,7 +11,7 @@
 
 const MODEL_ID = 'football-players-detection-3zvbc-lkn9q';
 const MODEL_VERSION = 1;
-const CONFIDENCE = 40;
+const CONFIDENCE = 25;
 const OVERLAP = 30;
 
 import { requireSupabaseUser } from './_authMiddleware.js';

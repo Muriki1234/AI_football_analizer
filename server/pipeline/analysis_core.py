@@ -61,7 +61,7 @@ YOLO_BATCH_SIZE       = 240  # 单批处理帧数（240 = 彻底填满剩余的2
 KEYPOINT_STRIDE       = int(os.environ.get("KEYPOINT_STRIDE", "10"))   # 每10帧检测一次关键点（避免快速平移期间线性插值滞后导致全员幽灵冲刺）
 MINIMAP_SMOOTH_WINDOW = 25
 SPEED_SMOOTH_WINDOW   = 5    # 速度计算用的 2D 坐标平滑窗口（避免过度抹平真实冲刺）
-PLAYER_CONF           = float(os.environ.get("PLAYER_CONF", "0.50"))  # 球员检测置信度
+PLAYER_CONF           = float(os.environ.get("PLAYER_CONF", "0.28"))  # 球员检测置信度（草根远端球员召回优化）
 BALL_CONF             = float(os.environ.get("BALL_CONF", "0.20"))    # 足球检测主置信度（初始化/重捕获）
 BALL_CONFIRM_CONF     = float(os.environ.get("BALL_CONFIRM_CONF", "0.10"))  # 连续轨迹内的时空门控确认阈值
 BASE_INFERENCE_CONF   = min(PLAYER_CONF, BALL_CONF, BALL_CONFIRM_CONF, 0.10)  # retain ByteTrack's second-pass candidates
@@ -413,7 +413,7 @@ class Tracker:
             self.tracker = AdaptiveByteTracker(
                 base_fps=25.0,
                 base_stride=YOLO_DETECTION_STRIDE,
-                track_activation_threshold=min(PLAYER_CONF, 0.40),
+                track_activation_threshold=min(PLAYER_CONF, 0.28),
                 minimum_matching_threshold=0.90,
                 base_lost_buffer_frames=36,
                 minimum_consecutive_frames=2,
@@ -731,6 +731,14 @@ class Tracker:
         sample_set = set(int(i) for i in (sample_frame_indices or [])
                          if 0 <= int(i) < total_frames)
 
+        try:
+            import torch as _torch_st
+            _use_cuda_st = _torch_st.cuda.is_available()
+        except Exception:
+            _use_cuda_st = False
+        _st_imgsz = int(os.environ.get("YOLO_IMGSZ", "1920" if _use_cuda_st else "1280"))
+        _st_batch = min(YOLO_BATCH_SIZE, 64) if _st_imgsz >= 1920 else YOLO_BATCH_SIZE
+
         pitch_y_bounds = None
         for start_idx, chunk in stream_video_chunks(video_path, chunk_size):
             if sampled_frames_out is not None and sample_set:
@@ -756,20 +764,20 @@ class Tracker:
 
             det_local = list(range(0, len(chunk), YOLO_DETECTION_STRIDE))
             det_dict  = {}
-            for i in range(0, len(det_local), YOLO_BATCH_SIZE):
-                batch_l = det_local[i:i+YOLO_BATCH_SIZE]
+            for i in range(0, len(det_local), _st_batch):
+                batch_l = det_local[i:i+_st_batch]
                 if pitch_y_bounds is not None:
                     y_min, y_max = pitch_y_bounds
                     cropped_batch = [chunk[j][y_min:y_max, :] for j in batch_l]
                     results = self.model.predict(cropped_batch, conf=BASE_INFERENCE_CONF, iou=0.45,
-                                                 verbose=False, half=True, imgsz=1280)
+                                                 verbose=False, half=_use_cuda_st, imgsz=_st_imgsz)
                     for res in results:
                         if hasattr(res, "boxes") and res.boxes is not None and len(res.boxes) > 0:
                             res.boxes.xyxy[:, [1, 3]] += y_min
                 else:
                     results = self.model.predict([chunk[j] for j in batch_l],
                                                  conf=BASE_INFERENCE_CONF, iou=0.45,
-                                                 verbose=False, half=True, imgsz=1280)
+                                                 verbose=False, half=_use_cuda_st, imgsz=_st_imgsz)
                 for res, local_idx in zip(results, batch_l):
                     det_dict[local_idx] = res
 
@@ -1208,11 +1216,13 @@ def run_merged_streaming_pipeline(video_path: str, total_frames: int,
     # on each model up front makes the model "warm" (fused, allocated),
     # so the pool can safely call .predict from multiple threads after.
     # Hardware-aware precision and resolution adaptation
+    # On GPU (RTX A5000 24GB), default to imgsz=1920 with batch<=64 for 3x grassroots ball/player recall.
     yolo_half = bool(use_cuda_streams)
-    yolo_imgsz = int(os.environ.get("YOLO_IMGSZ", "1280"))
+    yolo_imgsz = int(os.environ.get("YOLO_IMGSZ", "1920" if use_cuda_streams else "1280"))
+    yolo_batch_size = min(YOLO_BATCH_SIZE, 64) if yolo_imgsz >= 1920 else YOLO_BATCH_SIZE
     kpt_imgsz = int(os.environ.get("KPT_IMGSZ", "640"))
 
-    print(f"[MERGED] Warming up YOLO + keypoint models (half={yolo_half}, imgsz={yolo_imgsz})...")
+    print(f"[MERGED] Warming up YOLO + keypoint models (half={yolo_half}, imgsz={yolo_imgsz}, batch={yolo_batch_size})...")
     _warmup = np.zeros((480, 640, 3), dtype=np.uint8)
     try:
         tracker.model.predict([_warmup], conf=BASE_INFERENCE_CONF, iou=0.45,
@@ -1366,8 +1376,8 @@ def run_merged_streaming_pipeline(video_path: str, total_frames: int,
                 except Exception:
                     y_offset = 0
 
-            yolo_batches = [det_frames[i:i+YOLO_BATCH_SIZE]
-                            for i in range(0, len(det_frames), YOLO_BATCH_SIZE)]
+            yolo_batches = [det_frames[i:i+yolo_batch_size]
+                            for i in range(0, len(det_frames), yolo_batch_size)]
             yolo_futures = [pool.submit(_run_yolo_batch, b) for b in yolo_batches]
 
             # Submit Optical Flow asynchronously on CPU thread while YOLO runs on GPU

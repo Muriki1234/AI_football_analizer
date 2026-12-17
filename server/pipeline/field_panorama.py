@@ -254,8 +254,183 @@ def _prepared_reference(reader, prepared, players):
     return FieldPanorama(None, {}, descriptions, matrices), fit
 
 
-def add_panorama_samples(payload, video_path, players, tracked_bboxes, prepared=None):
-    """Attach optional panorama positions without changing canonical statistics."""
+def compose_panorama_homography_cm(reg_matrix, fit_inverse, frame_w, frame_h):
+    """Compose preview registration + user panorama calibration into a 3x3
+    full-resolution video-pixel -> Soccana pitch-cm homography.
+
+    Matches samurai_kinematics.project_target_positions:
+        px_m = x_cm / 100.0 - 7.5   (FIFA 0..105 m)
+        py_m = y_cm / 100.0 - 1.0   (FIFA 0..68 m)
+    """
+    if frame_w <= 0 or frame_h <= 0:
+        return None
+    m_reg = np.asarray(reg_matrix, dtype=np.float64)
+    m_inv = np.asarray(fit_inverse, dtype=np.float64).reshape(3, 3)
+    if m_reg.shape != (3, 3) or not np.isfinite(m_reg).all() or not np.isfinite(m_inv).all():
+        return None
+    s_prev = np.array([
+        [PREVIEW_WIDTH / float(frame_w), 0.0, 0.0],
+        [0.0, PREVIEW_HEIGHT / float(frame_h), 0.0],
+        [0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+    s_norm = np.array([
+        [1.0 / PREVIEW_WIDTH, 0.0, 0.0],
+        [0.0, 1.0 / PREVIEW_WIDTH, 0.0],
+        [0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+    s_soccana = np.array([
+        [10500.0, 0.0, 750.0],
+        [0.0, 6800.0, 100.0],
+        [0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+    h_cm = s_soccana @ m_inv @ s_norm @ m_reg @ s_prev
+    if not np.isfinite(h_cm).all() or abs(h_cm[2, 2]) < 1e-12:
+        return None
+    h_cm = h_cm / h_cm[2, 2]
+    if abs(np.linalg.det(h_cm)) < 1e-12:
+        return None
+    return h_cm
+
+
+def apply_prepared_panorama_calibration(
+    video_path,
+    tracks,
+    prepared,
+    stride=3,
+    max_stale_frames=18,
+    min_coverage=0.30,
+):
+    """Project all tracked players/ball/referees and build per-frame Soccana-cm
+    homographies from the user's manual panorama calibration (8-10 FIFA points).
+
+    When registration succeeds on >= min_coverage of frames, writes canonical
+    `position_transformed` (0..120 x 0..70 m) and `position_minimap` (0..12000 x
+    0..7000 cm) onto `tracks` so speed, distance, heatmaps, pass networks, and
+    SAMURAI target kinematics all use the user's manual calibration directly.
+    """
+    if not prepared or not isinstance(prepared, dict) or not prepared.get("fit"):
+        return {"applied": False, "frame_homographies": [], "registered_samples": 0, "covered_frames": 0, "coverage": 0.0}
+
+    players = tracks.get("players") or []
+    total_tracks = len(players)
+    if total_tracks == 0:
+        return {"applied": False, "frame_homographies": [], "registered_samples": 0, "covered_frames": 0, "coverage": 0.0}
+
+    reader = cv.VideoCapture(str(video_path))
+    try:
+        if not reader.isOpened():
+            return {"applied": False, "frame_homographies": [], "registered_samples": 0, "covered_frames": 0, "coverage": 0.0}
+        vid_w = int(reader.get(cv.CAP_PROP_FRAME_WIDTH))
+        vid_h = int(reader.get(cv.CAP_PROP_FRAME_HEIGHT))
+        panorama, fit = _prepared_reference(reader, prepared, players)
+        fit_inv = fit["inverse"]
+
+        stride = max(1, int(stride))
+        sampled_h = {}
+        reader.set(cv.CAP_PROP_POS_FRAMES, 0)
+        for idx in range(total_tracks):
+            if not reader.grab():
+                break
+            if idx % stride != 0 and idx != total_tracks - 1:
+                continue
+            ok, frame = reader.retrieve()
+            if not ok or frame is None:
+                continue
+            dets = players[idx] if idx < len(players) else {}
+            m_reg = panorama.register(frame, dets, frame_index=idx)
+            if m_reg is None:
+                continue
+            h_cm = compose_panorama_homography_cm(m_reg, fit_inv, vid_w, vid_h)
+            if h_cm is not None:
+                sampled_h[idx] = h_cm
+    finally:
+        reader.release()
+
+    if not sampled_h:
+        return {"applied": False, "frame_homographies": [None] * total_tracks, "registered_samples": 0, "covered_frames": 0, "coverage": 0.0}
+
+    reg_indices = sorted(sampled_h.keys())
+    frame_homographies = [None] * total_tracks
+    stale_flags = [True] * total_tracks
+    pos_ptr = 0
+    n_reg = len(reg_indices)
+    covered = 0
+    for fnum in range(total_tracks):
+        while pos_ptr + 1 < n_reg and reg_indices[pos_ptr + 1] <= fnum:
+            pos_ptr += 1
+        best_idx = reg_indices[pos_ptr]
+        best_dist = abs(fnum - best_idx)
+        if pos_ptr + 1 < n_reg:
+            nxt_idx = reg_indices[pos_ptr + 1]
+            nxt_dist = abs(nxt_idx - fnum)
+            if nxt_dist < best_dist:
+                best_idx = nxt_idx
+                best_dist = nxt_dist
+        if best_dist <= max_stale_frames:
+            frame_homographies[fnum] = sampled_h[best_idx].copy()
+            stale_flags[fnum] = bool(best_dist > stride)
+            covered += 1
+
+    coverage = covered / float(total_tracks)
+    if coverage < min_coverage:
+        return {
+            "applied": False,
+            "frame_homographies": frame_homographies,
+            "registered_samples": n_reg,
+            "covered_frames": covered,
+            "coverage": coverage,
+        }
+
+    for fnum in range(total_tracks):
+        h_cm = frame_homographies[fnum]
+        if h_cm is None:
+            continue
+        is_stale = stale_flags[fnum]
+        pos_targets = []
+        pos_points = []
+        for obj in ("players", "ball", "referees"):
+            otracks = tracks.get(obj)
+            if not isinstance(otracks, list) or fnum >= len(otracks):
+                continue
+            for info in otracks[fnum].values():
+                pos = info.get("position_adjusted") or info.get("position")
+                if not pos:
+                    bbox = info.get("bbox")
+                    if bbox and len(bbox) == 4:
+                        x1, y1, x2, y2 = bbox
+                        pos = [(x1 + x2) / 2.0, (y1 + y2) / 2.0 if obj == "ball" else y2]
+                if pos:
+                    pos_targets.append(info)
+                    pos_points.append(pos)
+        if not pos_points:
+            continue
+        pts_arr = np.asarray(pos_points, dtype=np.float64)
+        hom = np.c_[pts_arr, np.ones(len(pts_arr), dtype=np.float64)] @ h_cm.T
+        denom = hom[:, 2]
+        for info, hx, hy, hz in zip(pos_targets, hom[:, 0], hom[:, 1], denom):
+            if not (np.isfinite(hx) and np.isfinite(hy) and np.isfinite(hz)) or abs(hz) < 1e-8:
+                continue
+            tx = float(hx / hz) * 0.01
+            ty = float(hy / hz) * 0.01
+            tx_c = max(0.0, min(tx, 120.0))
+            ty_c = max(0.0, min(ty, 70.0))
+            info["raw_pitch_position"] = [tx, ty]
+            info["on_pitch"] = bool(-3.0 <= tx <= 123.0 and -3.0 <= ty <= 73.0)
+            info["homography_stale"] = is_stale
+            info["position_transformed"] = [tx_c, ty_c]
+            info["position_minimap"] = [tx_c * 100.0, ty_c * 100.0]
+
+    return {
+        "applied": True,
+        "frame_homographies": frame_homographies,
+        "registered_samples": n_reg,
+        "covered_frames": covered,
+        "coverage": coverage,
+    }
+
+
+def add_panorama_samples(payload, video_path, players, tracked_bboxes, prepared=None, ball=None):
+    """Attach optional panorama positions (players, target, and ball) for minimap display."""
     indices = payload["sample_indices"]
     if len(indices) < 3:
         return
@@ -276,6 +451,7 @@ def add_panorama_samples(payload, video_path, players, tracked_bboxes, prepared=
         reader.set(cv.CAP_PROP_POS_FRAMES, 0)
         previous_index = -1
         registered = []
+        ball_registered = []
         for index in indices:
             for _ in range(previous_index + 1, index + 1):
                 if not reader.grab():
@@ -284,6 +460,7 @@ def add_panorama_samples(payload, video_path, players, tracked_bboxes, prepared=
                 readable, frame = reader.retrieve()
                 if not readable:
                     registered.append(None)
+                    ball_registered.append(None)
                     previous_index = index
                     continue
                 previous_index = index
@@ -291,7 +468,11 @@ def add_panorama_samples(payload, video_path, players, tracked_bboxes, prepared=
                 matrix = panorama.register(frame, detections, index)
                 if matrix is None:
                     registered.append(None)
+                    ball_registered.append(None)
                     continue
+
+                height, width = frame.shape[:2]
+                scale_xy = np.array([PREVIEW_WIDTH / width, PREVIEW_HEIGHT / height], dtype=np.float64)
 
                 dots, feet = [], []
                 for player_id, info in detections.items():
@@ -299,19 +480,30 @@ def add_panorama_samples(payload, video_path, players, tracked_bboxes, prepared=
                     feet.append([(x1 + x2) / 2, y2])
                     dots.append({"id": int(player_id), "t": int(info.get("team") or 0)})
                 if index in tracked_bboxes:
-                    x, y, width, height = tracked_bboxes[index]
-                    feet.append([x + width / 2, y + height])
+                    x, y, width_b, height_b = tracked_bboxes[index]
+                    feet.append([x + width_b / 2, y + height_b])
                     dots.append({"id": -1, "t": 0, "tr": 1})
                 if feet:
-                    height, width = frame.shape[:2]
-                    projected = project(matrix, np.array(feet) * [PREVIEW_WIDTH / width, PREVIEW_HEIGHT / height])
+                    projected = project(matrix, np.array(feet) * scale_xy)
                     for dot, (x, y) in zip(dots, projected):
                         dot.update(x=round(float(x), 2), y=round(float(y), 2))
                     registered.append([dot for dot in dots if np.isfinite([dot["x"], dot["y"]]).all()])
                 else:
                     registered.append(None)
+
+                ball_pt = None
+                if ball and index < len(ball) and ball[index]:
+                    binfo = ball[index].get(1) or next(iter(ball[index].values()), None)
+                    if isinstance(binfo, dict) and binfo.get("bbox") and len(binfo["bbox"]) == 4:
+                        bx1, by1, bx2, by2 = binfo["bbox"]
+                        bproj = project(matrix, np.array([[(bx1 + bx2) / 2.0, by2]]) * scale_xy)[0]
+                        if np.isfinite(bproj).all():
+                            ball_pt = [round(float(bproj[0]), 2), round(float(bproj[1]), 2)]
+                ball_registered.append(ball_pt)
                 continue
-            registered.extend([None] * (len(indices) - len(registered)))
+            missing = len(indices) - len(registered)
+            registered.extend([None] * missing)
+            ball_registered.extend([None] * missing)
             break
     finally:
         reader.release()
@@ -320,5 +512,6 @@ def add_panorama_samples(payload, video_path, players, tracked_bboxes, prepared=
         payload["panorama"] = {
             **display,
             "frames": registered,
+            **({"ball": ball_registered} if any(ball_registered) else {}),
             **({"calibration": fit} if fit else {}),
         }

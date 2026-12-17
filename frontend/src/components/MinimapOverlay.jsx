@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import PropTypes from 'prop-types';
 import PanoramaCalibration from './PanoramaCalibration';
-import { panoramaPositions } from './panoramaGeometry';
+import { panoramaBallPosition, panoramaPositions } from './panoramaGeometry';
 import { HiExclamationTriangle, HiArrowsPointingOut } from 'react-icons/hi2';
 import { authHeaders } from '../services/config';
 import { useLanguage } from '../i18n/LanguageContext';
@@ -263,8 +263,10 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
             const trackingOnly = data.tracking_only && approximate;
             const frameB = sameProjection ? panoramaB || data.frames?.[b] || [] : [];
             const mapB = toMap(frameB);
-            const ballA = trackingOnly || panoramaA ? null : data.ball?.[a];
-            const ballB = sameProjection && !trackingOnly && !panoramaA ? data.ball?.[b] : null;
+            const panBallA = panoramaA ? panoramaBallPosition(data.panorama, a, panoramaCalibration, data.pitch) : null;
+            const panBallB = (panoramaA && sameProjection) ? panoramaBallPosition(data.panorama, b, panoramaCalibration, data.pitch) : null;
+            const ballA = trackingOnly ? null : (panoramaA ? (panBallA || data.ball?.[a]) : data.ball?.[a]);
+            const ballB = sameProjection && !trackingOnly ? (panoramaA ? (panBallB || data.ball?.[b]) : data.ball?.[b]) : null;
             const teamColors = data.team_colors || {};
             const mode = panoramaA ? 'panorama' : trackingOnly ? 'relative' : approximate ? 'estimated' : 'calibrated';
             if (canvas.dataset.mode !== mode) canvas.dataset.mode = mode;

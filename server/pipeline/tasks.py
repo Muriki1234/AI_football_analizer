@@ -279,16 +279,24 @@ def detect_frame_players(session_id: str, session: dict, frame_idx: int,
 
     h, w = frame.shape[:2]
     model = _get_yolo_model()
-    results = model.predict([frame], conf=0.30, iou=0.45, verbose=False)[0]
+    try:
+        import torch as _torch
+        _use_cuda_df = _torch.cuda.is_available()
+    except Exception:
+        _use_cuda_df = False
+    _df_imgsz = int(os.environ.get("DETECT_FRAME_IMGSZ", "1920" if _use_cuda_df else "1280"))
+    results = model.predict([frame], conf=0.25, iou=0.45, imgsz=_df_imgsz, verbose=False)[0]
 
-    # YOLO returns class names dict; pick the player class id
+    # YOLO returns class names dict; pick the player & referee class ids
     class_names = model.names
     player_class_id = None
+    referee_class_id = None
     for cid, name in class_names.items():
         n = name.lower()
         if "player" in n or "person" in n:
             player_class_id = cid
-            break
+        elif "referee" in n or "ref" == n:
+            referee_class_id = cid
     if player_class_id is None:
         player_class_id = 0
 
@@ -303,11 +311,38 @@ def detect_frame_players(session_id: str, session: dict, frame_idx: int,
             if "goalkeeper" in class_names[int(cid)].lower():
                 cls_ids[k] = player_class_id
 
+        # Collect confident referee boxes to suppress duplicate player boxes on referees
+        ref_boxes = []
+        if referee_class_id is not None:
+            for k, cid in enumerate(cls_ids):
+                if int(cid) == referee_class_id and float(confs[k]) >= 0.35:
+                    ref_boxes.append(boxes_xyxy[k])
+
+        def _overlaps_referee(box):
+            if not ref_boxes:
+                return False
+            x1, y1, x2, y2 = box
+            area_a = max(1e-6, (x2 - x1) * (y2 - y1))
+            for rx1, ry1, rx2, ry2 in ref_boxes:
+                ix1, iy1 = max(x1, rx1), max(y1, ry1)
+                ix2, iy2 = min(x2, rx2), min(y2, ry2)
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                if inter <= 0.0:
+                    continue
+                area_b = max(1e-6, (rx2 - rx1) * (ry2 - ry1))
+                if inter / (area_a + area_b - inter) >= 0.55:
+                    return True
+            return False
+
         # Sort by confidence descending so the best players come first
         order = np.argsort(-confs)
-        for player_no, k in enumerate(order, start=1):
+        player_no = 0
+        for k in order:
             if int(cls_ids[k]) != player_class_id:
                 continue
+            if _overlaps_referee(boxes_xyxy[k]):
+                continue
+            player_no += 1
             x1, y1, x2, y2 = boxes_xyxy[k].tolist()
             players.append({
                 "id": player_no,
@@ -1214,6 +1249,34 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
             vt.interpolate_2d_positions(tracks)
             _bench("keypoint_detection", _t)
         _check_memory_and_gc()
+
+        # ── 4.5 手动全景球场标定（8-10 FIFA 点）优先写入全局 2D 坐标与单应矩阵 ──
+        # 当用户完成了手动全景标定时，直接把标定的 FIFA 105×68m 坐标投影到全员、足球和
+        # target_homographies，驱动跑动距离、冲刺速度、传球网络、热图和小地图。
+        _prepared_pan = session.get("_prepared_panorama")
+        if _prepared_pan and isinstance(_prepared_pan, dict) and _prepared_pan.get("fit"):
+            try:
+                from .field_panorama import apply_prepared_panorama_calibration
+                _t_pan = _time.perf_counter()
+                _pan_cal = apply_prepared_panorama_calibration(
+                    video_path, tracks, _prepared_pan, stride=3, max_stale_frames=18,
+                )
+                if _pan_cal.get("applied"):
+                    target_homographies = _pan_cal["frame_homographies"]
+                    ViewTransformer().interpolate_2d_positions(tracks)
+                    print(
+                        f"[PANORAMA_CAL] Applied manual FIFA calibration to all tracks & target_homographies: "
+                        f"{_pan_cal['registered_samples']} keyframes registered, "
+                        f"{_pan_cal['covered_frames']}/{total} frames covered "
+                        f"({_pan_cal['coverage'] * 100:.1f}%) in {_time.perf_counter() - _t_pan:.2f}s"
+                    )
+                else:
+                    print(
+                        f"[PANORAMA_CAL] Registration coverage too low "
+                        f"({_pan_cal.get('coverage', 0.0) * 100:.1f}%), keeping auto keypoints/metrology"
+                    )
+            except Exception as _pan_err:
+                print(f"[PANORAMA_CAL] Failed to apply manual panorama calibration (non-fatal): {_pan_err}")
 
         # ── 5-7. 三路并行：速度计算 / 队伍颜色+投票 / 场景分割 ──────────
         # YOLO 结束后 GPU 已释放（SAMURAI 仍在后台跑），三个任务互不依赖：
@@ -2408,7 +2471,14 @@ def _export_position_jsons(session_id: str, tracks: dict, tracked_bboxes: dict,
         try:
             from .field_panorama import add_panorama_samples
 
-            add_panorama_samples(minimap_payload, panorama_video_path, tracks["players"], tracked_bboxes, prepared=prepared_panorama)
+            add_panorama_samples(
+                minimap_payload,
+                panorama_video_path,
+                tracks["players"],
+                tracked_bboxes,
+                prepared=prepared_panorama,
+                ball=tracks.get("ball"),
+            )
         except Exception as exc:
             print(f"[WARN] Panorama minimap unavailable (non-fatal): {exc}")
 
