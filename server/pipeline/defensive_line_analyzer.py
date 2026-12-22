@@ -255,7 +255,9 @@ class DefensiveLineAnalyzer:
             if matched_info and matched_info.get("team"):
                 tracked_teams.append(matched_info["team"])
 
-        tracked_team = int(np.median(tracked_teams)) if tracked_teams else 1
+        if tracked_teams.count(1) == tracked_teams.count(2):
+            raise ValueError("Cannot determine the tracked player's team")
+        tracked_team = 1 if tracked_teams.count(1) > tracked_teams.count(2) else 2
         opponent_team = 2 if tracked_team == 1 else 1
 
         attack_dir = self.resolve_attack_direction(tracks, tracked_team, opponent_team)
@@ -341,5 +343,6 @@ class DefensiveLineAnalyzer:
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         plt.tight_layout()
-        plt.savefig(str(output_path), dpi=150, bbox_inches="tight", facecolor=BG)
+        from server.pipeline.localized_media import save_chart
+        save_chart(fig, str(output_path), dpi=150, bbox_inches="tight", facecolor=BG)
         plt.close()

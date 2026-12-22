@@ -1,3 +1,4 @@
+import { localizedMessage } from '../i18n/messages';
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
@@ -189,7 +190,7 @@ export default function MultiSegmentConfig() {
                 setFrameIndices(indices);
                 setSegments(newSegments);
             } catch (e) {
-                toast.error('Failed to load session: ' + e.message);
+                toast.error(localizedMessage(e.message, lang, t('common.error')));
             }
         })();
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -262,7 +263,7 @@ export default function MultiSegmentConfig() {
                                 frameUrl: data.annotated_frame_url,
                                 imgDims: data.image_dimensions,
                                 error: players.length === 0
-                                    ? t('config.noPlayersDetected')
+                                    ? 'noPlayers'
                                     : null,
                               }
                             : s
@@ -485,7 +486,7 @@ export default function MultiSegmentConfig() {
                         </div>
                     ) : active.error ? (
                         <div className="config-frame-placeholder">
-                            <span style={{ color: '#f87171' }}>{active.error}</span>
+                            <span style={{ color: '#f87171' }}>{active.error === 'noPlayers' ? t('config.noPlayersDetected') : localizedMessage(active.error, lang, t('config.detectionFailed'))}</span>
                             <button
                                 className="btn btn-ghost"
                                 style={{ marginTop: 12 }}

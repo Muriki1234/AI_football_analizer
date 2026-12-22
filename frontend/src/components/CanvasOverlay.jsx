@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { authHeaders } from '../services/config';
 
-const CanvasOverlay = ({ dataUrl, videoRef, visible }) => {
+const CanvasOverlay = ({ dataUrl, videoRef, visible, lang = 'en' }) => {
     const canvasRef = useRef(null);
     const [overlayData, setOverlayData] = useState(null);
 
@@ -88,8 +88,8 @@ const CanvasOverlay = ({ dataUrl, videoRef, visible }) => {
                         const h = y2 - y1;
                         
                         // Set colors based on team
-                        let strokeStyle = "rgba(0, 255, 0, 0.7)"; // fallback green
-                        if (overlayData.team_colors && overlayData.team_colors[team]) {
+                        let strokeStyle = "rgba(148, 163, 184, 0.8)";
+                        if ((team === 1 || team === 2) && overlayData.team_colors && overlayData.team_colors[team]) {
                             // The hex color needs some transparency
                             const hex = overlayData.team_colors[team];
                             const r = parseInt(hex.slice(1, 3), 16);
@@ -158,7 +158,7 @@ const CanvasOverlay = ({ dataUrl, videoRef, visible }) => {
                     ctx.fillStyle = "black";
                     ctx.font = "bold 12px Arial";
                     ctx.textAlign = "center";
-                    ctx.fillText("Tracked Target", sx + Math.max(100, sw)/2, sy - 5);
+                    ctx.fillText(lang === 'zh' ? '追踪目标' : 'Tracked Target', sx + Math.max(100, sw)/2, sy - 5);
                 }
             }
         };
@@ -174,7 +174,7 @@ const CanvasOverlay = ({ dataUrl, videoRef, visible }) => {
             video.removeEventListener('seeked', drawFrame);
             video.removeEventListener('timeupdate', drawFrame);
         };
-    }, [visible, overlayData, videoRef]);
+    }, [visible, overlayData, videoRef, lang]);
 
     return (
         <canvas

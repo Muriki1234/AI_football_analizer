@@ -265,8 +265,8 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
             const mapB = toMap(frameB);
             const panBallA = panoramaA ? panoramaBallPosition(data.panorama, a, panoramaCalibration, data.pitch) : null;
             const panBallB = (panoramaA && sameProjection) ? panoramaBallPosition(data.panorama, b, panoramaCalibration, data.pitch) : null;
-            const ballA = trackingOnly ? null : (panoramaA ? (panBallA || data.ball?.[a]) : data.ball?.[a]);
-            const ballB = sameProjection && !trackingOnly ? (panoramaA ? (panBallB || data.ball?.[b]) : data.ball?.[b]) : null;
+            const ballA = trackingOnly ? null : (panoramaA ? panBallA : data.ball?.[a]);
+            const ballB = sameProjection && !trackingOnly ? (panoramaA ? panBallB : data.ball?.[b]) : null;
             const teamColors = data.team_colors || {};
             const mode = panoramaA ? 'panorama' : trackingOnly ? 'relative' : approximate ? 'estimated' : 'calibrated';
             if (canvas.dataset.mode !== mode) canvas.dataset.mode = mode;
@@ -298,7 +298,7 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
                 const x = pb ? pa.x + (pb.x - pa.x) * alpha : pa.x;
                 const y = pb ? pa.y + (pb.y - pa.y) * alpha : pa.y;
                 const [px, py] = toPx(x, y);
-                const color = teamColors[String(pa.t)]
+                const color = ![1, 2].includes(pa.t) ? '#94a3b8' : teamColors[String(pa.t)]
                     || (pa.t === 1 ? '#3498db' : pa.t === 2 ? '#e74c3c' : '#94a3b8');
                 ctx.fillStyle = color;
                 ctx.beginPath();
@@ -312,7 +312,7 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
                 const x = pb ? trackedPa.x + (pb.x - trackedPa.x) * alpha : trackedPa.x;
                 const y = pb ? trackedPa.y + (pb.y - trackedPa.y) * alpha : trackedPa.y;
                 const [px, py] = toPx(x, y);
-                const color = teamColors[String(trackedPa.t)]
+                const color = ![1, 2].includes(trackedPa.t) ? '#94a3b8' : teamColors[String(trackedPa.t)]
                     || (trackedPa.t === 1 ? '#3498db'
                         : trackedPa.t === 2 ? '#e74c3c' : '#94a3b8');
                 ctx.fillStyle = color;
@@ -359,7 +359,7 @@ export default function MinimapOverlay({ dataUrl, videoRef, visible, onExpand, e
             className={`minimap-overlay ${dragging ? 'is-dragging' : ''}`}
             style={{ ...style, position: 'absolute', zIndex: 10 }}
             onMouseDown={handleMouseDown}
-            title="Drag to move"
+            title={language === 'zh' ? '拖动调整位置' : 'Drag to move'}
             ref={wrapperRef}
         >
             <canvas

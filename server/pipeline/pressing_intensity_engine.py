@@ -231,7 +231,7 @@ class PressingIntensityEngine:
                     carrier_id = pid
                     carrier_team = teams.get(pid)
 
-            if carrier_id is None or carrier_team is None:
+            if carrier_id is None or carrier_team not in (1, 2):
                 continue
 
             c_pos = f_players[carrier_id]
@@ -239,7 +239,7 @@ class PressingIntensityEngine:
             # Find defending players pressing this carrier
             for d_pid, d_pos in f_players.items():
                 d_team = teams.get(d_pid)
-                if d_team is None or d_team == carrier_team:
+                if d_team not in (1, 2) or d_team == carrier_team:
                     continue
 
                 dist_to_carrier = math.hypot(d_pos[0] - c_pos[0], d_pos[1] - c_pos[1])
@@ -546,5 +546,6 @@ class PressingIntensityEngine:
 
         fig.suptitle(title, color="white", fontsize=13, fontweight="bold", y=0.98)
         plt.tight_layout()
-        plt.savefig(str(output_path), dpi=150, bbox_inches="tight")
+        from server.pipeline.localized_media import save_chart
+        save_chart(fig, str(output_path), dpi=150, bbox_inches="tight")
         plt.close()

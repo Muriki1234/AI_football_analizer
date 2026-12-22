@@ -31,7 +31,7 @@ WORKDIR /app
 #  - build-essential + gcc: a few pip wheels (pandas, scipy) trigger source
 #    builds on slim if the wheel arch doesn't match. ~150MB but reliable.
 #  - git: pip install of `sports` package from git.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get install -y fonts-noto-cjk --no-install-recommends \
     ffmpeg \
     libgl1 \
     libglib2.0-0 \

@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { HiPause, HiPlay, HiSpeakerWave, HiSpeakerXMark, HiPencil, HiArrowsPointingOut } from 'react-icons/hi2';
 
-const SEGMENT_STYLES = {
-    first_half: { color: '#3498db', label: 'First Half' },
-    second_half: { color: '#e74c3c', label: 'Second Half' },
-    halftime: { color: '#94a3b8', label: 'Halftime' },
-    pre_match: { color: '#64748b', label: 'Pre Match' },
-    post_match: { color: '#64748b', label: 'Post Match' },
-    match: { color: '#3498db', label: 'Full Match' },
-    full_match: { color: '#3498db', label: 'Full Match' },
-};
+const segmentStyles = zh => ({
+    first_half: { color: '#3498db', label: (zh ? '上半场' : 'First Half') },
+    second_half: { color: '#e74c3c', label: (zh ? '下半场' : 'Second Half') },
+    halftime: { color: '#94a3b8', label: (zh ? '中场休息' : 'Halftime') },
+    pre_match: { color: '#64748b', label: (zh ? '赛前' : 'Pre Match') },
+    post_match: { color: '#64748b', label: (zh ? '赛后' : 'Post Match') },
+    match: { color: '#3498db', label: (zh ? '全场' : 'Full Match') },
+    full_match: { color: '#3498db', label: (zh ? '全场' : 'Full Match') },
+});
 
 const formatTime = (sec) => {
     const safeSec = Number.isFinite(sec) ? Math.max(0, sec) : 0;
@@ -18,7 +18,8 @@ const formatTime = (sec) => {
     return `${m}:${s}`;
 };
 
-export default function VideoTimelineMarkers({ segments, matchPeriods, fps, totalFrames, videoRef, drawMode, onToggleDraw, highlights, tacticalDrawings = [] }) {
+export default function VideoTimelineMarkers({ lang = 'en', segments, matchPeriods, fps, totalFrames, videoRef, drawMode, onToggleDraw, highlights, tacticalDrawings = [] }) {
+    const zh = lang === 'zh';
     const containerRef = useRef(null);
     const [currentTime, setCurrentTime] = useState(0);
     const [duration, setDuration] = useState(0);
@@ -89,7 +90,7 @@ export default function VideoTimelineMarkers({ segments, matchPeriods, fps, tota
 
             return {
                 ...seg,
-                style: SEGMENT_STYLES[seg.type] || { color: '#64748b', label: seg.type },
+                style: segmentStyles(zh)[seg.type] || { color: '#64748b', label: seg.type },
                 startSec: safeStart,
                 endSec: safeEnd,
                 widthPct,
@@ -97,7 +98,7 @@ export default function VideoTimelineMarkers({ segments, matchPeriods, fps, tota
                 isSeparator: rawWidth <= 0.1,
             };
         });
-    }, [segments, fps, totalFrames, activeDuration]);
+    }, [segments, fps, totalFrames, activeDuration, zh]);
 
     const globalMaxSpeed = useMemo(() => {
         let m = 20; // fallback scale
@@ -200,8 +201,8 @@ export default function VideoTimelineMarkers({ segments, matchPeriods, fps, tota
                         type="button"
                         className="video-markers__play"
                         onClick={togglePlay}
-                        aria-label={isPlaying ? 'Pause replay' : 'Play replay'}
-                        title={isPlaying ? 'Pause' : 'Play'}
+                        aria-label={isPlaying ? (zh ? '暂停回放' : 'Pause replay') : (zh ? '播放回放' : 'Play replay')}
+                        title={isPlaying ? (zh ? '暂停' : 'Pause') : (zh ? '播放' : 'Play')}
                     >
                         {isPlaying ? <HiPause /> : <HiPlay />}
                     </button>
@@ -209,8 +210,8 @@ export default function VideoTimelineMarkers({ segments, matchPeriods, fps, tota
                         type="button"
                         className="video-markers__play"
                         onClick={toggleMute}
-                        aria-label={isMuted ? 'Unmute' : 'Mute'}
-                        title={isMuted ? 'Unmute' : 'Mute'}
+                        aria-label={isMuted ? (zh ? '取消静音' : 'Unmute') : (zh ? '静音' : 'Mute')}
+                        title={isMuted ? (zh ? '取消静音' : 'Unmute') : (zh ? '静音' : 'Mute')}
                     >
                         {isMuted ? <HiSpeakerXMark /> : <HiSpeakerWave />}
                     </button>
@@ -224,8 +225,8 @@ export default function VideoTimelineMarkers({ segments, matchPeriods, fps, tota
                             const v = videoRef?.current;
                             if (v && nextState && !v.paused) v.pause?.();
                         }}
-                        aria-label={drawMode ? 'Exit Drawing Mode' : 'Enter Drawing Mode'}
-                        title="战术画笔"
+                        aria-label={drawMode ? (zh ? '退出绘图' : 'Exit Drawing Mode') : (zh ? '进入绘图' : 'Enter Drawing Mode')}
+                        title={zh ? '战术画笔' : 'Tactical pen'}
                         style={drawMode ? { color: '#38bdf8', background: 'rgba(56, 189, 248, 0.15)' } : {}}
                     >
                         <HiPencil />
@@ -242,8 +243,8 @@ export default function VideoTimelineMarkers({ segments, matchPeriods, fps, tota
                                 wrap.requestFullscreen().catch(()=>{});
                             }
                         }}
-                        aria-label="Toggle Fullscreen"
-                        title="全屏 (F)"
+                        aria-label={zh ? '切换全屏' : 'Toggle Fullscreen'}
+                        title={zh ? '全屏 (F)' : 'Fullscreen (F)'}
                     >
                         <HiArrowsPointingOut />
                     </button>
@@ -254,7 +255,7 @@ export default function VideoTimelineMarkers({ segments, matchPeriods, fps, tota
                     onPointerDown={handlePointerDown}
                     onPointerMove={handlePointerMove}
                     onPointerLeave={handlePointerLeave}
-                    aria-label="Replay progress"
+                    aria-label={zh ? '回放进度' : 'Replay progress'}
                     style={{ position: 'relative', cursor: 'pointer' }}
                 >
                     <span className="video-markers__segments">
@@ -295,7 +296,7 @@ export default function VideoTimelineMarkers({ segments, matchPeriods, fps, tota
                                         height: `${heightPct}%`,
                                         background: color,
                                     }}
-                                    title={`Intensity/Speed: ${speed} km/h`}
+                                    title={`${zh ? '强度/速度' : 'Intensity/Speed'}: ${speed} km/h`}
                                 />
                             );
                         })}
@@ -313,7 +314,7 @@ export default function VideoTimelineMarkers({ segments, matchPeriods, fps, tota
                                 key={`hl-${i}`}
                                 className="video-markers__highlight-dot"
                                 style={{ left: `${pct}%` }}
-                                title={`Highlight: ${hl.label}`}
+                                title={`${zh ? '精彩时刻' : 'Highlight'}: ${hl.label}`}
                                 onClick={(e) => {
                                     e.stopPropagation();
                                     seekTo(hl.time);
@@ -331,7 +332,7 @@ export default function VideoTimelineMarkers({ segments, matchPeriods, fps, tota
                                 key={`td-${i}`}
                                 className="video-markers__tactical-dot"
                                 style={{ left: `${pct}%` }}
-                                title="我的战术画板"
+                                title={zh ? '我的战术画板' : 'My tactical board'}
                                 onClick={(e) => {
                                     e.stopPropagation();
                                     if (videoRef?.current) videoRef.current.pause();

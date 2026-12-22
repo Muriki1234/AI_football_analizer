@@ -90,6 +90,7 @@ def stitch_fragmented_tracklets(
     max_interp_gap: int = 12,
     tracklet_lab_colors: Optional[Dict[int, np.ndarray]] = None,
     max_color_delta_e: float = 28.0,
+    kit_teams: Optional[Dict[int, int]] = None,
 ) -> Dict[str, Any]:
     """
     Stitches fragmented non-overlapping player tracklets in-place.
@@ -115,6 +116,10 @@ def stitch_fragmented_tracklets(
         lab_a = tracklet_lab_colors.get(tid_a) if tracklet_lab_colors else None
         for j, tid_b in enumerate(tids):
             if i == j:
+                continue
+            if (kit_teams and kit_teams.get(tid_a) in (1, 2)
+                    and kit_teams.get(tid_b) in (1, 2)
+                    and kit_teams[tid_a] != kit_teams[tid_b]):
                 continue
             b = summaries[tid_b]
             gap = b.start_frame - a.end_frame
@@ -178,6 +183,7 @@ def stitch_fragmented_tracklets(
             x = parent[x]
         return x
 
+    chain_team = {tid: team for tid, team in (kit_teams or {}).items() if team in (1, 2)}
     merges = 0
     for _, tid_a, tid_b in edges:
         ra, rb = find(tid_a), find(tid_b)
@@ -186,7 +192,11 @@ def stitch_fragmented_tracklets(
         # Keep the earlier-starting track ID as canonical root
         if summaries[rb].start_frame < summaries[ra].start_frame:
             ra, rb = rb, ra
+        if ra in chain_team and rb in chain_team and chain_team[ra] != chain_team[rb]:
+            continue
         if chain_frames[ra].isdisjoint(chain_frames[rb]):
+            if rb in chain_team:
+                chain_team[ra] = chain_team[rb]
             parent[rb] = ra
             chain_frames[ra].update(chain_frames[rb])
             merges += 1

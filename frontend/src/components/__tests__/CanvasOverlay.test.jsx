@@ -52,12 +52,25 @@ describe('CanvasOverlay', () => {
 
     it('fetches overlay data when dataUrl is provided', async () => {
         render(<CanvasOverlay dataUrl="test-data.json" videoRef={videoRef} visible={true} />);
-        expect(mockFetch).toHaveBeenCalledWith('test-data.json');
+        expect(mockFetch).toHaveBeenCalledWith('test-data.json', { headers: expect.anything() });
         
         await waitFor(() => {
             expect(videoRef.current.addEventListener).toHaveBeenCalledWith('seeked', expect.any(Function));
             expect(videoRef.current.addEventListener).toHaveBeenCalledWith('timeupdate', expect.any(Function));
         });
+    });
+
+    it('redraws the paused target in place without reloading the tracks', async () => {
+        const ctx = document.createElement('canvas').getContext('2d');
+        vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx);
+        videoRef.current.currentTime = 0.02;
+        videoRef.current.paused = true;
+        const view = render(<CanvasOverlay dataUrl="test.json" videoRef={videoRef} visible lang="zh" />);
+        await waitFor(() => expect(ctx.fillText).toHaveBeenCalledWith('追踪目标', 60, 5));
+        view.rerender(<CanvasOverlay dataUrl="test.json" videoRef={videoRef} visible lang="en" />);
+        expect(ctx.fillText).toHaveBeenLastCalledWith('Tracked Target', 60, 5);
+        expect(videoRef.current.currentTime).toBe(0.02);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
     });
 
     it('cleans up event listeners on unmount', async () => {

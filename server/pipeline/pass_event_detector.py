@@ -180,13 +180,19 @@ class PassEventDetector:
         player_trajectories: Dict[int, Dict[int, Tuple[float, float]]],
         player_teams: Dict[int, int],
         team_attacking_direction: Optional[Dict[int, int]] = None,
+        *,
+        sample_stride: int = 1,
+        excluded_controllers: Optional[Dict[int, set]] = None,
     ) -> List[PassEvent]:
         """
         Detects pass events across frames.
         ball_trajectory: {frame_idx: (x, y)}
         player_trajectories: {frame_idx: {player_id: (x, y)}}
         player_teams: {player_id: team_id}
+        sample_stride: Expected spacing in original frames. A gap ends the play.
         """
+        if sample_stride < 1:
+            raise ValueError("Expected a positive sample stride")
         if not ball_trajectory or not player_trajectories:
             return []
 
@@ -202,13 +208,35 @@ class PassEventDetector:
         candidate_start_frame: int = 0
         candidate_start_xy: Tuple[float, float] = (0.0, 0.0)
 
+        previous_frame = None
         for f_idx in sorted_frames:
             b_xy = norm_ball[f_idx]
             frame_players = norm_players.get(f_idx, {})
+            # Missing coordinates do not establish release, reception or flight.
+            # Tolerate a single missed airborne sample (<= 2 * sample_stride) while a pass
+            # is already in flight so 1 dropped ball frame mid-pass does not erase real passes.
+            usable = bool(frame_players) and all(map(math.isfinite, b_xy))
+            max_allowed_step = (2 * sample_stride) if pass_in_flight else sample_stride
+            if not usable or (previous_frame is not None and f_idx - previous_frame > max_allowed_step):
+                pass_in_flight = False
+                candidate_passer_id = None
+                current_possessor = None
+                consecutive_control_frames = 0
+            previous_frame = f_idx
+            if not usable:
+                continue
 
             closest_pid, closest_dist = self._find_closest_player(b_xy, frame_players)
             has_controller = closest_pid is not None and closest_dist <= self.control_radius_m
 
+            if has_controller and excluded_controllers and closest_pid in excluded_controllers.get(f_idx, ()):
+                # An official near the ball proves neither release nor reception.
+                # Do not silently give control to the next-nearest player.
+                pass_in_flight = False
+                candidate_passer_id = None
+                current_possessor = None
+                consecutive_control_frames = 0
+                continue
             if not pass_in_flight:
                 if has_controller:
                     if closest_pid == current_possessor:
@@ -220,13 +248,20 @@ class PassEventDetector:
                     if current_possessor is not None and consecutive_control_frames >= 2:
                         pass_in_flight = True
                         candidate_passer_id = current_possessor
-                        candidate_start_frame = f_idx - 1
-                        last_f = candidate_start_frame if candidate_start_frame in norm_ball else f_idx
-                        candidate_start_xy = norm_ball[last_f]
+                        candidate_start_frame = f_idx - sample_stride
+                        candidate_start_xy = norm_ball[candidate_start_frame]
                     current_possessor = None
                     consecutive_control_frames = 0
             else:
                 flight_frames = f_idx - candidate_start_frame
+                if flight_frames > self.max_flight_frames or (
+                    has_controller and closest_pid == candidate_passer_id
+                ):
+                    # The original player recovered the ball, or the flight expired.
+                    pass_in_flight = False
+                    current_possessor = closest_pid if has_controller else None
+                    consecutive_control_frames = int(has_controller)
+                    continue
 
                 if not self._is_in_bounds(b_xy):
                     dist = self._euclidean_dist(candidate_start_xy, b_xy)
@@ -297,12 +332,10 @@ class PassEventDetector:
                     pass_in_flight = False
                     current_possessor = closest_pid
                     consecutive_control_frames = 1
-                elif flight_frames > self.max_flight_frames:
-                    pass_in_flight = False
-                    current_possessor = None
-                    consecutive_control_frames = 0
 
-        return passes
+        # Unknown affiliation cannot establish a completion or a turnover.
+        return [p for p in passes if p.passer_team in (1, 2)
+                and (p.receiver_id is None or p.receiver_team in (1, 2))]
 
     def build_pass_network(
         self,

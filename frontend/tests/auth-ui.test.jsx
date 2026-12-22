@@ -1,5 +1,10 @@
+import { LanguageProvider } from '../src/i18n/LanguageContext';
+const render = ui => {
+    localStorage.setItem('pitchlogic_app_lang', 'en');
+    return rtlRender(<LanguageProvider>{ui}</LanguageProvider>);
+};
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, cleanup } from '@testing-library/react';
+import { fireEvent, render as rtlRender, screen, waitFor, cleanup } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 const auth = vi.hoisted(() => ({ signInWithOtp: vi.fn(), verifyOtp: vi.fn(), signInWithPassword: vi.fn(), resetPasswordForEmail: vi.fn(), signUp: vi.fn(), resend: vi.fn() }));
 const state = vi.hoisted(() => ({ user: null, loading: false, recovery: false }));

@@ -316,6 +316,7 @@ class HeatmapSpatialStabilizer:
                 mask = normed > 18
                 result = pitch.copy()
                 result[mask] = cv2.addWeighted(pitch[mask], 0.35, hmap[mask], 0.65, 0)
+                Path(output_path).with_suffix(".zh.png").unlink(missing_ok=True)
                 cv2.imwrite(str(output_path), result)
                 return True
             except (ImportError, Exception):
@@ -374,7 +375,8 @@ class HeatmapSpatialStabilizer:
         ax.tick_params(colors="white")
 
         plt.tight_layout()
-        plt.savefig(str(output_path), dpi=150, facecolor=fig.get_facecolor(), edgecolor="none")
+        from server.pipeline.localized_media import save_chart
+        save_chart(fig, str(output_path), dpi=150, facecolor=fig.get_facecolor(), edgecolor="none")
         plt.close(fig)
         return True
 
@@ -400,6 +402,7 @@ class HeatmapSpatialStabilizer:
         ax.set_xlim(0, PITCH_LENGTH_M)
         ax.set_ylim(0, PITCH_WIDTH_M)
         plt.tight_layout()
-        plt.savefig(str(output_path), dpi=120, facecolor=fig.get_facecolor(), edgecolor="none")
+        from server.pipeline.localized_media import save_chart
+        save_chart(fig, str(output_path), dpi=120, facecolor=fig.get_facecolor(), edgecolor="none")
         plt.close(fig)
         return True

@@ -178,6 +178,7 @@ class TrackletPerceptualTeamClassifier:
 
         self.tracklets: Dict[int, TrackletProfile] = {}
         self.is_fitted: bool = False
+        self._lab_weights = np.ones(3, dtype=np.float32)
         self.team_centroids_lab: Optional[np.ndarray] = None  # shape (2, 3)
         self.team_assignments: Dict[int, Dict[str, Any]] = {}
         self.team_colors_hex: Dict[str, str] = {"team_1": "#3b82f6", "team_2": "#ef4444"}
@@ -189,6 +190,7 @@ class TrackletPerceptualTeamClassifier:
         bbox: Sequence[float],
         frame_bgr: np.ndarray,
         field_mask: Optional[np.ndarray] = None,
+        *, track_row=None,
     ) -> bool:
         """
         Extract torso ROI from player bounding box, filter grass, and record Lab color sample.
@@ -234,6 +236,26 @@ class TrackletPerceptualTeamClassifier:
             (self.grass_hue_range[1], 255, 255),
         )
 
+        # Dry or sunlit turf can be yellower than the fixed HSV grass range.
+        # Require a consistent local background on both sides before removing
+        # matching pixels. Preserve brighter yellow shirts on ochre pitches.
+        torso_lab = cv2.cvtColor(torso_bgr, cv2.COLOR_BGR2Lab)
+        flank = max(4, bw // 2)
+        if x1 >= flank and x2 + flank <= w:
+            strips = np.stack([frame_bgr[ty1:ty2, x1-flank:x1],
+                               frame_bgr[ty1:ty2, x2:x2+flank]])
+            samples = strips.reshape(2, -1, 3)
+            hsv = cv2.cvtColor(samples, cv2.COLOR_BGR2HSV)
+            turf = ((hsv[:, :, 0] >= 22) & (hsv[:, :, 0] <= 85)
+                    & (hsv[:, :, 1] >= self.grass_sat_min)
+                    & (hsv[:, :, 2] >= self.grass_val_min))
+            if np.all(turf.mean(axis=1) >= .55):
+                labs = cv2.cvtColor(samples, cv2.COLOR_BGR2Lab)
+                sides = np.array([np.median(side[mask], axis=0) for side, mask in zip(labs, turf)])
+                if np.linalg.norm(sides[0] - sides[1]) <= 22:
+                    background = np.linalg.norm(torso_lab - sides.mean(axis=0), axis=2) <= 20
+                    grass_mask[background] = 255
+
         # Incorporate external field mask if available
         if field_mask is not None:
             field_roi = field_mask[ty1:ty2, tx1:tx2]
@@ -251,8 +273,6 @@ class TrackletPerceptualTeamClassifier:
             # Too much grass or too few jersey pixels
             return False
 
-        # Convert to CIE Lab
-        torso_lab = cv2.cvtColor(torso_bgr, cv2.COLOR_BGR2Lab)
         jersey_pixels_lab = torso_lab[jersey_mask > 0]
 
         # Use median in Lab space for extreme outlier/number printing resilience
@@ -273,13 +293,173 @@ class TrackletPerceptualTeamClassifier:
             grass_ratio=grass_ratio,
             pixel_count=valid_pixel_count,
         )
+        if track_row is not None:
+            track_row["_kit_sample"] = sample
         profile.add_sample(sample)
         return True
+
+    def bootstrap_missing_profiles(self, frames, players):
+        """Sample only real player boxes for IDs missing live colour evidence."""
+        known = {pid for pid, profile in self.tracklets.items() if profile.samples}
+        for frame, image in frames.items():
+            if image is None or not 0 <= frame < len(players):
+                continue
+            for pid, row in players[frame].items():
+                if pid in known or row.get("interpolated") or row.get("is_estimated"):
+                    continue
+                box = row.get("bbox")
+                if box is not None and len(box) == 4:
+                    self.add_observation(frame, pid, box, image)
+
+    def collect_frame(self, frame_idx, rows, image):
+        """Keep the current torso observation until sparse tracks are split."""
+        from .assistant_official import collect_flag_signals
+        collect_flag_signals(rows, image)
+        for pid, row in rows.items():
+            self.add_observation(frame_idx, pid, row["bbox"], image, track_row=row)
+
+    @staticmethod
+    def _persistent_team_change(chroma, history, i, stride, centers):
+        """Check both kits over longer windows when brightness is unreliable."""
+        if centers is None or i < 10 or i + 10 > len(history):
+            return False
+        if history[i+9].frame_idx - history[i-10].frame_idx > 25 * stride:
+            return False
+        if history[i].frame_idx - history[i-1].frame_idx > 2 * stride:
+            return False
+        teams = []
+        for window, edge in ((chroma[i-10:i], -1), (chroma[i:i+10], 0)):
+            median = np.median(window, axis=0)
+            scatter = np.linalg.norm(window - median, axis=1)
+            if scatter[edge] > 10 or np.count_nonzero(scatter <= 10) < 7:
+                return False
+            distances = np.linalg.norm(centers - median, axis=1)
+            if distances.min() > 10 or distances.max() - distances.min() < 15:
+                return False
+            teams.append(np.argmin(distances))
+        return teams[0] != teams[1]
+
+    def split_kit_changes(self, tracks, stride):
+        """Break a ByteTrack ID at a sustained chroma discontinuity, before interpolation."""
+        samples = {}
+        players = tracks["players"]
+        next_id = 1 + max((int(pid) for group in players for pid in group), default=0)
+        for group in players:
+            for pid, row in group.items():
+                sample = row.pop("_kit_sample", None)
+                if sample is not None:
+                    samples.setdefault(pid, []).append(sample)
+
+        self.stitch_teams = {}
+        centers = None
+        if len(self.tracklets) >= 8:
+            provisional = TrackletPerceptualTeamClassifier()
+            provisional.tracklets = self.tracklets
+            if provisional.fit().get("lightness_weight", 1) < 1:
+                centers = provisional.team_centroids_lab[:, 1:]
+        splits = {}
+        for pid, history in samples.items():
+            if len(history) < 6:
+                continue
+            # Ignore lightness changes from shadows. Demand a sharp transition
+            # and three consistent measurements on each side, not a single flash.
+            chroma = np.array([s.lab_median[1:] for s in history])
+            jumps = np.linalg.norm(np.diff(chroma, axis=0), axis=1)
+            last = 0
+            for i in np.flatnonzero(jumps >= (15 if centers is not None else 24)) + 1:
+                if i-last >= 10 and self._persistent_team_change(chroma, history, i, stride, centers):
+                    splits.setdefault(pid, {})[history[i].frame_idx] = next_id
+                    next_id += 1
+                    last = i
+                    continue
+                if jumps[i-1] < 24:
+                    continue
+                if i-last < 3 or i+3 > len(history):
+                    continue
+                gap = history[i].frame_idx - history[i-1].frame_idx
+                if gap > 2 * stride:
+                    # Reacquisition after occlusion needs stronger evidence than
+                    # adjacent frames. Require two dense, stable colour runs.
+                    if (gap > 10 * stride or i-last < 4 or i+4 > len(history)
+                            or history[i-1].frame_idx - history[i-4].frame_idx != 3 * stride
+                            or history[i+3].frame_idx - history[i].frame_idx != 3 * stride
+                            or jumps[i-1] < 36):
+                        continue
+                    left, right = chroma[i-4:i], chroma[i:i+4]
+                    if np.linalg.norm(left.mean(axis=0)-right.mean(axis=0)) < 36:
+                        continue
+                else:
+                    if history[i+2].frame_idx - history[i-3].frame_idx > 6 * stride:
+                        continue
+                    left, right = chroma[i-3:i], chroma[i:i+3]
+                a, b = left.mean(axis=0), right.mean(axis=0)
+                if (np.linalg.norm(a-b) < 28 or np.linalg.norm(left-a, axis=1).max() > 12
+                        or np.linalg.norm(right-b, axis=1).max() > 12):
+                    continue
+                splits.setdefault(pid, {})[history[i].frame_idx] = next_id
+                next_id += 1
+                last = i
+
+        # Rebuild only affected profiles. Do not carry the old team's votes forward.
+        for pid, changes in splits.items():
+            current = pid
+            self.tracklets[pid] = TrackletProfile(pid)
+            for sample in samples[pid]:
+                if sample.frame_idx in changes:
+                    current = changes[sample.frame_idx]
+                    self.tracklets[current] = TrackletProfile(current)
+                self.tracklets[current].add_sample(sample)
+        if splits:
+            mapping = {}
+            for i, group in enumerate(players):
+                for pid in list(group):
+                    if pid not in splits:
+                        continue
+                    if i in splits[pid]:
+                        mapping[pid] = splits[pid][i]
+                    if pid in mapping:
+                        current = mapping[pid]
+                        row = group.pop(pid)
+                        row["track_id"] = current
+                        group[current] = row
+                        evidence = tracks.get("player_detection_evidence", {}).get(i, {})
+                        for obs in evidence.get("observations", []):
+                            if obs.get("track_id") == pid:
+                                obs["track_id"] = current
+        # The stitcher can otherwise join a newly split player to a different
+        # opponent whose full Lab distance is below the generic threshold.
+        if centers is not None:
+            # Sample across the full segment. Top quality alone can favor
+            # short occlusions over the dominant kit in backlit footage.
+            segments = {}
+            for pid, history in samples.items():
+                current = pid
+                for sample in history:
+                    current = splits.get(pid, {}).get(sample.frame_idx, current)
+                    segments.setdefault(current, []).append(sample)
+            for pid, history in segments.items():
+                profile = self.tracklets[pid]
+                if len(history) > profile.max_samples:
+                    bins = np.array_split(np.arange(len(history)), profile.max_samples)
+                    profile.samples = []
+                    for indices in bins:
+                        labs = np.array([history[j].lab_median for j in indices])
+                        distance = np.linalg.norm(labs - np.median(labs, axis=0), axis=1)
+                        profile.samples.append(history[indices[np.argmin(distance)]])
+                color = profile.get_aggregate_lab()
+                if color is None or len(profile.samples) < 3:
+                    continue
+                distances = np.linalg.norm(centers - color[1:], axis=1)
+                if distances.min() <= 10 and distances.max() - distances.min() >= 15:
+                    self.stitch_teams[pid] = int(np.argmin(distances)) + 1
+        return splits
 
     def fit(self) -> Dict[str, Any]:
         """
         Cluster tracklets into Team 1 and Team 2, identifying Goalkeepers and Referees.
         """
+        self.team_assignments.clear()
+        self._lab_weights = np.ones(3, dtype=np.float32)
         tracklet_ids: List[int] = []
         features_list: List[np.ndarray] = []
 
@@ -303,13 +483,23 @@ class TrackletPerceptualTeamClassifier:
 
         data = np.array(features_list, dtype=np.float32)
 
-        # First pass K-Means with K=2
-        centroids, labels, inertia = run_kmeans_pp(data, k=2, n_init=15)
+        # Backlighting can split red/white stripes and yellow shirts by
+        # brightness alone. Use colour only when it separates two sizeable
+        # groups much more clearly. Retain luminance for black/white kits.
+        centroids, _, _ = run_kmeans_pp(data, k=2, n_init=15)
+        original_chroma = np.linalg.norm(centroids[0, 1:] - centroids[1, 1:])
+        if len(data) >= 8:
+            weights = np.array([.2, 1, 1], dtype=np.float32)
+            alternative, labels, _ = run_kmeans_pp(data * weights, k=2, n_init=15)
+            separation = np.linalg.norm(alternative[0, 1:] - alternative[1, 1:])
+            support = np.bincount(labels, minlength=2)
+            if separation > max(20, 1.5 * original_chroma) and support.min() >= len(data) * .2:
+                self._lab_weights = weights
+                centroids = alternative / weights
 
-        # Calculate distances from each tracklet to its assigned cluster centroid
-        dists_to_c0 = np.array([delta_e_cie76(f, centroids[0]) for f in data])
-        dists_to_c1 = np.array([delta_e_cie76(f, centroids[1]) for f in data])
-        min_dists = np.minimum(dists_to_c0, dists_to_c1)
+        min_dists = np.linalg.norm(
+            (data[:, None, :] - centroids) * self._lab_weights, axis=2
+        ).min(axis=1)
 
         # Detect potential Goalkeeper / Referee outliers
         # (far from both centroids by more than outlier_cluster_threshold_de)
@@ -320,7 +510,8 @@ class TrackletPerceptualTeamClassifier:
         inlier_indices = np.where(~is_outlier)[0]
         if len(inlier_indices) >= 2:
             inlier_data = data[inlier_indices]
-            centroids, inlier_labels, _ = run_kmeans_pp(inlier_data, k=2, n_init=15)
+            centroids, _, _ = run_kmeans_pp(inlier_data * self._lab_weights, k=2, n_init=15)
+            centroids /= self._lab_weights
 
         self.team_centroids_lab = centroids
 
@@ -340,8 +531,8 @@ class TrackletPerceptualTeamClassifier:
         # Assign all observed tracklets
         for idx, tid in enumerate(tracklet_ids):
             lab = data[idx]
-            d1 = delta_e_cie76(lab, self.team_centroids_lab[0])
-            d2 = delta_e_cie76(lab, self.team_centroids_lab[1])
+            d1 = float(np.linalg.norm((lab - self.team_centroids_lab[0]) * self._lab_weights))
+            d2 = float(np.linalg.norm((lab - self.team_centroids_lab[1]) * self._lab_weights))
 
             # Outlier classification: Goalkeeper vs Referee
             is_gk_or_ref = idx in outlier_indices
@@ -383,6 +574,7 @@ class TrackletPerceptualTeamClassifier:
             "total_tracklets": len(tracklet_ids),
             "outliers_detected": len(outlier_indices),
             "inter_team_delta_e": round(inter_team_distance, 2),
+            "lightness_weight": round(float(self._lab_weights[0]), 2),
             "team_1_hex": self.team_colors_hex["team_1"],
             "team_2_hex": self.team_colors_hex["team_2"],
         }
@@ -406,8 +598,8 @@ class TrackletPerceptualTeamClassifier:
         if profile is not None:
             agg_lab = profile.get_aggregate_lab()
             if agg_lab is not None and self.team_centroids_lab is not None:
-                d1 = delta_e_cie76(agg_lab, self.team_centroids_lab[0])
-                d2 = delta_e_cie76(agg_lab, self.team_centroids_lab[1])
+                d1 = float(np.linalg.norm((agg_lab - self.team_centroids_lab[0]) * self._lab_weights))
+                d2 = float(np.linalg.norm((agg_lab - self.team_centroids_lab[1]) * self._lab_weights))
                 team_id = 1 if d1 <= d2 else 2
                 tot_d = max(1e-4, d1 + d2)
                 confidence = round(0.50 + 0.50 * (abs(d2 - d1) / tot_d), 3)
@@ -460,9 +652,8 @@ class TrackletPerceptualTeamClassifier:
                 return assignment
 
         # Final fallback: explicit unassigned confidence 0.0
-        # Alternates or sets neutral to avoid biasing Team 1
         assignment = {
-            "team_id": 1,
+            "team_id": 0,
             "confidence": 0.0,
             "is_goalkeeper": False,
             "is_referee": False,

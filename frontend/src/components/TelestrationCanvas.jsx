@@ -210,17 +210,17 @@ export default function TelestrationCanvas({ active, parentRef, videoRef, width,
                 <button
                     className={`draw-toolbar__btn ${tool === 'pen' ? 'is-active' : ''}`}
                     onClick={() => setTool('pen')}
-                    title={t('telestration.pen')}
+                    title={t('dashboard.telestration.pen')}
                 ><HiPencil /></button>
                 <button
                     className={`draw-toolbar__btn ${tool === 'arrow' ? 'is-active' : ''}`}
                     onClick={() => setTool('arrow')}
-                    title={t('telestration.arrow')}
+                    title={t('dashboard.telestration.arrow')}
                 ><HiArrowUpRight /></button>
                 <button
                     className={`draw-toolbar__btn ${tool === 'circle' ? 'is-active' : ''}`}
                     onClick={() => setTool('circle')}
-                    title={t('telestration.circle')}
+                    title={t('dashboard.telestration.circle')}
                 ><FiCircle /></button>
                 <div className="draw-toolbar__sep" />
                 
@@ -228,7 +228,7 @@ export default function TelestrationCanvas({ active, parentRef, videoRef, width,
                 <button
                     className={`draw-toolbar__btn ${isDashed ? 'is-active' : ''}`}
                     onClick={() => setIsDashed(!isDashed)}
-                    title={t('telestration.dashToggle')}
+                    title={t('dashboard.telestration.dashToggle')}
                     style={{ position: 'relative', width: '32px' }}
                 >
                     <div style={{ position: 'absolute', top: '50%', left: 4, right: 4, height: 0, borderBottom: '2px dashed currentColor' }} />
@@ -237,17 +237,17 @@ export default function TelestrationCanvas({ active, parentRef, videoRef, width,
                 <button
                     className={`draw-toolbar__btn ${lineWidth === 2 ? 'is-active' : ''}`}
                     onClick={() => setLineWidth(2)}
-                    title={t('telestration.lineThin')}
+                    title={t('dashboard.telestration.lineThin')}
                 ><HiMinus style={{ transform: 'scaleY(0.5)' }} /></button>
                 <button
                     className={`draw-toolbar__btn ${lineWidth === 4 ? 'is-active' : ''}`}
                     onClick={() => setLineWidth(4)}
-                    title={t('telestration.lineMedium')}
+                    title={t('dashboard.telestration.lineMedium')}
                 ><HiMinus /></button>
                 <button
                     className={`draw-toolbar__btn ${lineWidth === 8 ? 'is-active' : ''}`}
                     onClick={() => setLineWidth(8)}
-                    title={t('telestration.lineThick')}
+                    title={t('dashboard.telestration.lineThick')}
                 ><HiMinus style={{ transform: 'scaleY(2)' }} /></button>
 
                 <div className="draw-toolbar__sep" />
@@ -263,9 +263,9 @@ export default function TelestrationCanvas({ active, parentRef, videoRef, width,
                 
                 <div className="draw-toolbar__sep" />
                 
-                <button className="draw-toolbar__btn" onClick={handleUndo} title={t('telestration.undo')}><HiArrowUturnLeft /></button>
-                <button className="draw-toolbar__btn" onClick={handleClear} title={t('telestration.clear')}><HiTrash /></button>
-                <button className="draw-toolbar__btn" onClick={handleScreenshot} title={t('telestration.snapshot')}><HiCamera /></button>
+                <button className="draw-toolbar__btn" onClick={handleUndo} title={t('dashboard.telestration.undo')}><HiArrowUturnLeft /></button>
+                <button className="draw-toolbar__btn" onClick={handleClear} title={t('dashboard.telestration.clear')}><HiTrash /></button>
+                <button className="draw-toolbar__btn" onClick={handleScreenshot} title={t('dashboard.telestration.snapshot')}><HiCamera /></button>
             </div>
         </>
     );

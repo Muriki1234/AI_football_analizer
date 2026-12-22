@@ -425,7 +425,8 @@ class VAROffsideEvaluator:
         ax.axis("off")
 
         if output_path:
-            plt.savefig(output_path, dpi=120, bbox_inches="tight", facecolor=fig.get_facecolor())
+            from server.pipeline.localized_media import save_chart
+            save_chart(fig, output_path, dpi=120, bbox_inches="tight", facecolor=fig.get_facecolor())
             plt.close(fig)
             return None
 

@@ -40,6 +40,7 @@ export default class ErrorBoundary extends Component {
     reset = () => this.setState({ error: null });
 
     render() {
+        const zh = document.documentElement.lang.startsWith('zh');
         if (!this.state.error) return this.props.children;
 
         const isChunkLoadError = Boolean(
@@ -77,14 +78,10 @@ export default class ErrorBoundary extends Component {
                     {isChunkLoadError ? (
                         <>
                             <h1 style={{ margin: 0, fontSize: '1.4rem', color: '#60a5fa' }}>
-                                新版本已更新 / App Updated
+                                {zh ? '新版本已更新' : 'App Updated'}
                             </h1>
                             <p style={{ color: '#cbd5e1', marginTop: 10, lineHeight: 1.6, fontSize: '0.95rem' }}>
-                                系统刚刚发布了最新优化版本，当前页面正在请求旧版组件资源。点击下方按钮即可加载最新版本。
-                                <br />
-                                <span style={{ fontSize: '0.85rem', color: '#94a3b8' }}>
-                                    A new version has been deployed. Please reload the page to load the latest resources.
-                                </span>
+                                {zh ? '页面已更新，请刷新以加载最新版本。' : 'A new version is available. Please reload the page.'}
                             </p>
                             <div style={{ display: 'flex', gap: 10, marginTop: 20 }}>
                                 <button
@@ -99,7 +96,7 @@ export default class ErrorBoundary extends Component {
                                         cursor: 'pointer',
                                     }}
                                 >
-                                    立即刷新 / Reload
+                                    {zh ? '立即刷新' : 'Reload'}
                                 </button>
                                 <button
                                     onClick={() => (window.location.href = '/')}
@@ -112,16 +109,15 @@ export default class ErrorBoundary extends Component {
                                         cursor: 'pointer',
                                     }}
                                 >
-                                    返回主页 / Home
+                                    {zh ? '返回主页' : 'Home'}
                                 </button>
                             </div>
                         </>
                     ) : (
                         <>
-                            <h1 style={{ margin: 0, fontSize: '1.5rem' }}>Something broke.</h1>
+                            <h1 style={{ margin: 0, fontSize: '1.5rem' }}>{zh ? '页面出错了。' : 'Something broke.'}</h1>
                             <p style={{ color: '#94a3b8', marginTop: 8 }}>
-                                The page hit an unexpected error. Details below — screenshot it
-                                if you need to report it.
+                                {zh ? '页面发生意外错误，详情如下。' : 'An unexpected error occurred. Details are shown below.'}
                             </p>
                             <pre
                                 style={{
@@ -149,7 +145,7 @@ export default class ErrorBoundary extends Component {
                                         cursor: 'pointer',
                                     }}
                                 >
-                                    Try again
+                                {zh ? '重试' : 'Try again'}
                                 </button>
                                 <button
                                     onClick={() => (window.location.href = '/')}
@@ -162,7 +158,7 @@ export default class ErrorBoundary extends Component {
                                         cursor: 'pointer',
                                     }}
                                 >
-                                    Home
+                                {zh ? '首页' : 'Home'}
                                 </button>
                             </div>
                         </>

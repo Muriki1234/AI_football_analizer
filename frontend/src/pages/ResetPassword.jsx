@@ -1,3 +1,4 @@
+import { localizedMessage } from '../i18n/messages';
 import { useState } from 'react';
 import { Link, Navigate } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
@@ -25,7 +26,7 @@ export default function ResetPassword() {
             const result = await supabase.auth.updateUser({ password });
             if (result.error) throw result.error;
             finishRecovery(); setPassword(''); setConfirmation(''); setDone(true);
-        } catch (e) { setError(authErrorMessage(e)); }
+        } catch (e) { setError(authErrorMessage(e, language)); }
         finally { setBusy(false); }
     };
 
@@ -39,10 +40,10 @@ export default function ResetPassword() {
                 {user ? (
                     <>
                         <p className="login-card__subtitle">{t('auth.passwordMinLength')}</p>
-                        {error && <p className="auth-message auth-message--error" role="alert">{error}</p>}
+                        {error && <p className="auth-message auth-message--error" role="alert">{localizedMessage(error, language, t('common.error'))}</p>}
                         <form className="login-form" onSubmit={submit}>
                             <div className="login-field">
-                                <label htmlFor="new-password">{t('auth.passwordLabel')}</label>
+                                <label htmlFor="new-password">{t('auth.newPassword')}</label>
                                 <div className="login-input-wrap">
                                     <input
                                         id="new-password"

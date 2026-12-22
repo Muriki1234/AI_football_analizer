@@ -1,7 +1,9 @@
+import { useLanguage } from '../i18n/LanguageContext';
 import { motion } from 'framer-motion';
 import './Heatmap.css';
 
 export default function Heatmap() {
+    const { isZh } = useLanguage();
     return (
         <motion.div
             className="heatmap-panel card"
@@ -9,7 +11,7 @@ export default function Heatmap() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 16 }}
         >
-            <h3 className="heatmap-panel__title">Position Heatmap</h3>
+            <h3 className="heatmap-panel__title">{isZh ? '位置热力图' : 'Position Heatmap'}</h3>
             <div className="heatmap-pitch">
                 {/* SVG Football Pitch */}
                 <svg viewBox="0 0 680 440" className="heatmap-pitch__svg">
@@ -58,9 +60,9 @@ export default function Heatmap() {
 
                 {/* Legend */}
                 <div className="heatmap-legend">
-                    <span><i style={{ background: '#00e59b' }} /> High Activity</span>
-                    <span><i style={{ background: '#f59e0b' }} /> Medium</span>
-                    <span><i style={{ background: '#ef4444' }} /> Sprint Zone</span>
+                    <span><i style={{ background: '#00e59b' }} /> {isZh ? '高活动量' : 'High Activity'}</span>
+                    <span><i style={{ background: '#f59e0b' }} /> {isZh ? '中等' : 'Medium'}</span>
+                    <span><i style={{ background: '#ef4444' }} /> {isZh ? '冲刺区' : 'Sprint Zone'}</span>
                 </div>
             </div>
         </motion.div>

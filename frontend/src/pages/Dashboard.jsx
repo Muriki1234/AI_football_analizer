@@ -28,6 +28,7 @@ import {
 
 import { absUrl, API_KEY } from '../services/config';
 import StepNav from '../components/StepNav';
+import { localizedMessage } from '../i18n/messages';
 import VideoTimelineMarkers from '../components/VideoTimelineMarkers';
 import CanvasOverlay from '../components/CanvasOverlay';
 import MinimapOverlay from '../components/MinimapOverlay';
@@ -66,7 +67,32 @@ const PHASE_LABELS = {
     tracking_failed: 'Tracking failed.',
 };
 
-const STAGE_LABELS = {
+const STAGES_ZH = {
+    samurai_queued: 'SAMURAI排队中',
+    extracting_frames: '正在提取视频帧',
+    samurai_running: 'SAMURAI正在追踪球员',
+    samurai_done: '追踪完成',
+    loading_video: '正在加载视频信息',
+    yolo_detection: 'YOLO检测中',
+    camera_motion: '正在补偿镜头运动',
+    keypoint_detection: '正在检测球场关键点',
+    perspective: '正在转换球场坐标',
+    speed_calc: '正在计算速度和距离',
+    speed_calculation: '正在计算速度和距离',
+    team_colors: '正在识别队服颜色',
+    team_assignment: '正在识别队服颜色',
+    team_color_init: '正在识别队服颜色',
+    team_voting: '正在分配队伍',
+    possession_detection: '正在计算控球',
+    possession: '正在计算控球',
+    scene_segmentation: '正在划分场景',
+    computing_summary: '正在生成摘要',
+    summary: '正在生成摘要',
+    done: '分析完成',
+    analysis_error: '分析失败',
+};
+
+const STAGES_EN = {
     samurai_queued: 'Queued for SAMURAI…',
     extracting_frames: 'Extracting frames for SAMURAI…',
     samurai_running: 'SAMURAI tracking the selected player…',
@@ -101,10 +127,13 @@ const taskResultUrl = (sessionId, rawUrl) => {
     return artifactUrl(sessionId, rawUrl.replace(/^\//, ''));
 };
 
-const taskTextResult = (result) => {
+const taskTextResult = (result, lang) => {
     if (!result) return '';
-    if (typeof result === 'string') return result;
-    return result.report_markdown || result.summary || '';
+    const text = result.reports?.[lang] || (typeof result === 'string' ? result : result.report_markdown || result.summary || '');
+    if (typeof text !== 'string' || !text) return '';
+    if (lang === 'en' && /[\u3400-\u9fff]/.test(text)) return 'Generate the report again for an English version.';
+    if (lang === 'zh' && !/[\u3400-\u9fff]/.test(text)) return '请重新生成报告以获取中文版。';
+    return text;
 };
 
 // ── Helpers for the data-analysis panel ────────────────────────────────────
@@ -112,6 +141,7 @@ export default function Dashboard() {
     const location = useLocation();
     const navigate = useNavigate();
     const { lang, t } = useLanguage();
+    const STAGE_LABELS = lang === 'zh' ? STAGES_ZH : STAGES_EN;
 
     const tacticalCharts = useMemo(() => {
         return TACTICAL_CHARTS_CONFIG.map((c) => ({
@@ -175,7 +205,12 @@ export default function Dashboard() {
     const telestrationRef = useRef(null);
 
     const [activeTacticalTab, setActiveTacticalTab] = useState('pass_network');
-    const [tacticalModalChart, setTacticalModalChart] = useState(null);
+    const [selectedChart, setTacticalModalChart] = useState(null);
+    const tacticalModalChart = tacticalCharts.find(c => c.id === selectedChart?.id);
+    const [media, setMedia] = useState({});
+    const chartFile = chart => lang === 'zh' ? chart.filename.replace(/\.png$/, '.zh.png') : chart.filename;
+    const chartLink = chart => taskResultUrl(sessionId, media[sessionId]?.[chart.feature]?.[lang]);
+    useEffect(() => { setTacticalImgStatus({}); }, [lang, sessionId]);
     const [tacticalImgStatus, setTacticalImgStatus] = useState({});
     const [tacticalVersion, setTacticalVersion] = useState({});
     const [isGeneratingTactical, setIsGeneratingTactical] = useState({});
@@ -187,7 +222,7 @@ export default function Dashboard() {
         try {
             await queueFeature(sessionId, chart.feature || chart.id);
             toast.success(t('dashboard.chartDispatched', { label: chart.label }), { id: tId });
-            const imgPath = `/api/sessions/${sessionId}/files/${chart.filename}${API_KEY ? `?key=${encodeURIComponent(API_KEY)}` : ''}`;
+            const imgPath = `/api/sessions/${sessionId}/files/${chartFile(chart)}${API_KEY ? `?key=${encodeURIComponent(API_KEY)}` : ''}`;
             const targetUrl = absUrl(imgPath);
             let attempts = 0;
             const pollId = setInterval(async () => {
@@ -211,7 +246,7 @@ export default function Dashboard() {
                 }
             }, 800);
         } catch (err) {
-            toast.error(t('dashboard.chartFail', { error: err.message }), { id: tId });
+            toast.error(t('dashboard.chartFail', { error: localizedMessage(err.message, lang, t('common.error')) }), { id: tId });
             setIsGeneratingTactical(prev => ({ ...prev, [chart.id]: false }));
         }
     };
@@ -255,7 +290,7 @@ export default function Dashboard() {
                 toast(t('dashboard.copilotEventsMatched', { count: data.total_matched_events, remaining }), { id: tId });
             }
         } catch (err) {
-            toast.error(err.message || t('dashboard.copilotFailed'), { id: tId });
+            toast.error(localizedMessage(err.message, lang, t('dashboard.copilotFailed')), { id: tId });
         } finally {
             setCoachLoading(false);
         }
@@ -312,7 +347,7 @@ export default function Dashboard() {
                 }
             }, 1000);
         } catch (err) {
-            toast.error(t('dashboard.highlightsFail', { error: err.message }), { id: tId });
+            toast.error(t('dashboard.highlightsFail', { error: localizedMessage(err.message, lang, t('common.error')) }), { id: tId });
             setHighlightsLoading(false);
         }
     };
@@ -488,7 +523,7 @@ export default function Dashboard() {
                 }
             } catch (e) {
                 const msg = e?.response?.data?.detail || e?.message || t('dashboard.failedToStart');
-                setError(msg); toast.error(msg);
+                setError(msg); toast.error(localizedMessage(msg, lang, t('dashboard.failedToStart')));
             }
         })();
     }, [sessionId, selectedBbox, multiSegments, playerName, startWithoutSelection]);
@@ -499,6 +534,11 @@ export default function Dashboard() {
         let cancelled = false;
 
         const handleAiTask = (t) => {
+            if (t.result?.localized_urls && ['done', 'completed'].includes(t.status)) {
+                setMedia(prev => ({ ...prev, [sessionId]: {
+                    ...prev[sessionId], [t.task_type]: t.result.localized_urls,
+                }}));
+            }
             const isAi = t.task_type?.startsWith('ai_summary');
             if (!isAi) return;
             const isPlayer = t.task_type === 'ai_summary_player' || t.result?.analysis_mode === 'player';
@@ -647,7 +687,7 @@ export default function Dashboard() {
     const currentSummary = viewMode === 'player' ? aiSummaryPlayer : aiSummaryTeam;
 
     const aiMarkdown = useMemo(() => {
-        const txt = taskTextResult(currentSummary);
+        const txt = taskTextResult(currentSummary, lang);
         if (!txt) return '';
         try {
             let html = DOMPurify.sanitize(marked.parse(txt));
@@ -663,10 +703,10 @@ export default function Dashboard() {
             return html;
         }
         catch { return DOMPurify.sanitize(txt); }
-    }, [currentSummary]);
+    }, [currentSummary, lang]);
 
     const aiHighlights = useMemo(() => {
-        const txt = taskTextResult(currentSummary);
+        const txt = taskTextResult(currentSummary, lang);
         if (!txt) return [];
         const highlights = [];
         const regex = /[\[【](\d{1,2}:)?(\d{1,3}):(\d{2})[\]】]/g;
@@ -682,7 +722,7 @@ export default function Dashboard() {
             }
         }
         return highlights;
-    }, [currentSummary]);
+    }, [currentSummary, lang]);
 
     const handleGenerateAI = async () => {
         if (aiGenerating || !sessionId) return;
@@ -698,7 +738,7 @@ export default function Dashboard() {
                     : t('dashboard.teamGenerating')
             );
         } catch (e) {
-            toast.error(e?.message || t('common.error'));
+            toast.error(localizedMessage(e?.message, lang, t('common.error')));
             setAiGenerating(false);
             setAiGeneratingMode(null);
         }
@@ -885,7 +925,7 @@ export default function Dashboard() {
                 <button
                     className={`dashboard-v2__hamburger ${drawerOpen ? 'is-active' : ''}`}
                     onClick={() => setDrawerOpen((v) => !v)}
-                    aria-label="Toggle analysis panel"
+                    aria-label={lang === 'zh' ? '切换分析面板' : 'Toggle analysis panel'}
                 >
                     {drawerOpen ? <HiXMark /> : <HiBars3 />}
                 </button>
@@ -916,7 +956,7 @@ export default function Dashboard() {
                 )}
                 {(isFailed || error) && (
                     <motion.div className="dashboard__error-banner" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
-                        <HiExclamationCircle /> {error || session?.error || t('dashboard.pipelineFailed')}
+                        <HiExclamationCircle /> {localizedMessage(error || session?.error, lang, t('dashboard.pipelineFailed'))}
                     </motion.div>
                 )}
             </AnimatePresence>
@@ -992,7 +1032,7 @@ export default function Dashboard() {
                                         <p>{t('dashboard.buffering')}</p>
                                     </div>
                                 )}
-                                <CanvasOverlay
+                                <CanvasOverlay lang={lang}
                                     dataUrl={overlayDataUrl}
                                     videoRef={heroVideoRef}
                                     visible={overlayOn}
@@ -1027,7 +1067,7 @@ export default function Dashboard() {
                         )}
 
                         {session?.status === 'analysis_done' && (
-                            <VideoTimelineMarkers
+                            <VideoTimelineMarkers lang={lang}
                                 segments={session?.segments}
                                 matchPeriods={session?.match_periods_frames}
                                 fps={session?.video_fps}
@@ -1065,7 +1105,7 @@ export default function Dashboard() {
                                     <HiMapPin />
                                     <span>{t('dashboard.minimapOverlay')}</span>
                                     <span className={`drawer__toggle ${minimapOn ? 'on' : ''}`}>
-                                        {minimapOn ? 'ON' : 'OFF'}
+                                        {lang === 'zh' ? (minimapOn ? '开' : '关') : (minimapOn ? 'ON' : 'OFF')}
                                     </span>
                                 </button>
                             </div>
@@ -1079,7 +1119,7 @@ export default function Dashboard() {
                                     <HiFire />
                                     <span>{t('dashboard.telestrationBoard')}</span>
                                     <span className={`drawer__toggle ${drawMode ? 'on' : ''}`}>
-                                        {drawMode ? 'ON' : 'OFF'}
+                                        {lang === 'zh' ? (drawMode ? '开' : '关') : (drawMode ? 'ON' : 'OFF')}
                                     </span>
                                 </button>
                             </div>
@@ -1091,6 +1131,16 @@ export default function Dashboard() {
                                     <span>{t('dashboard.dataAnalysis')}</span>
                                 </div>
                                 <DataAnalysisPanel playerSummary={playerSummaryJson} />
+                                {Object.entries(media[sessionId] || {}).map(([type, urls]) => {
+                                    const chart = tacticalCharts.find(c => c.feature === type);
+                                    const names = lang === 'zh'
+                                        ? { minimap_replay: '小地图回放', heatmap: '热力图', speed_chart: '速度图', sprint_analysis: '冲刺分析', offside_var: '越位分析', ai_summary_team: '球队报告', ai_summary_player: '球员报告' }
+                                        : { minimap_replay: 'Minimap replay', heatmap: 'Heatmap', speed_chart: 'Speed chart', sprint_analysis: 'Sprints', offside_var: 'Offside review', ai_summary_team: 'Team report', ai_summary_player: 'Player report' };
+                                    const label = chart?.label || names[type] || (lang === 'zh' ? '分析文件' : 'Analysis file');
+                                    return urls[lang] && <a key={type} className="btn btn-ghost" href={taskResultUrl(sessionId, urls[lang])} target="_blank" rel="noreferrer">
+                                        {lang === 'zh' ? '打开' : 'Open '}{label}
+                                    </a>;
+                                })}
                             </div>
 
                             {SHOW_EXPERIMENTAL_FEATURES && (<>
@@ -1121,7 +1171,7 @@ export default function Dashboard() {
                                         const curChart = tacticalCharts.find((c) => c.id === activeTacticalTab) || tacticalCharts[0];
                                         const curVer = tacticalVersion[curChart.id];
                                         const vParam = curVer ? `&v=${curVer}` : '';
-                                        const chartUrl = absUrl(`/api/sessions/${sessionId}/files/${curChart.filename}${API_KEY ? `?key=${encodeURIComponent(API_KEY)}${vParam}` : (curVer ? `?v=${curVer}` : '')}`);
+                                        const chartUrl = chartLink(curChart) || absUrl(`/api/sessions/${sessionId}/files/${chartFile(curChart)}${API_KEY ? `?key=${encodeURIComponent(API_KEY)}${vParam}` : (curVer ? `?v=${curVer}` : '')}`);
                                         const isErr = tacticalImgStatus[curChart.id] === 'error';
                                         return (
                                             <div>
@@ -1191,7 +1241,7 @@ export default function Dashboard() {
 
                             {/* 20-Zone JDP Spatial Radar */}
                             <div className="drawer__item is-static">
-                                <PitchZoneAnalysisPanel
+                                <PitchZoneAnalysisPanel lang={lang}
                                     onSeekTimestamp={(sec) => {
                                         if (heroVideoRef.current) {
                                             heroVideoRef.current.currentTime = sec;
@@ -1319,7 +1369,7 @@ export default function Dashboard() {
                                                             {turn.role === 'user' ? t('dashboard.you') : t('dashboard.coach')}
                                                         </span>
                                                         <div className="coach-qa-turn__text">
-                                                            {turn.text.split('\n').map((line, i) => (
+                                                            {(turn.role === 'user' ? turn.text : localizedMessage(turn.text, lang, t('dashboard.copilotFailed'))).split('\n').map((line, i) => (
                                                                 <p key={i}>{line}</p>
                                                             ))}
                                                         </div>
@@ -1344,7 +1394,7 @@ export default function Dashboard() {
                                                     )}
                                                 </div>
                                                 <div className="coach-qa-result__text">
-                                                    {coachAnswer.tactical_summary?.split('\n').map((line, i) => (
+                                                    {localizedMessage(coachAnswer.tactical_summary, lang, t('dashboard.copilotLimitReached')).split('\n').map((line, i) => (
                                                         <p key={i}>{line}</p>
                                                     ))}
                                                 </div>
@@ -1509,7 +1559,7 @@ export default function Dashboard() {
                                                                 {thumbUrl ? (
                                                                     <img
                                                                         src={thumbUrl}
-                                                                        alt={clip.metadata?.title || clip.clip_id}
+                                                                        alt={localizedMessage(clip.metadata?.title, lang, defaultClipTitle)}
                                                                         className="highlight-card__thumb"
                                                                         onError={(e) => { e.target.style.display = 'none'; }}
                                                                     />
@@ -1533,7 +1583,7 @@ export default function Dashboard() {
                                                             </div>
                                                             <div className="highlight-card__info">
                                                                 <div className="highlight-card__title">
-                                                                    {clip.metadata?.title || defaultClipTitle}
+                                                                    {localizedMessage(clip.metadata?.title, lang, defaultClipTitle)}
                                                                 </div>
                                                                 <div className="highlight-card__actions">
                                                                     <button
@@ -1704,7 +1754,7 @@ export default function Dashboard() {
                             {(() => {
                                 const modalVer = tacticalVersion[tacticalModalChart.id];
                                 const modalVParam = modalVer ? `&v=${modalVer}` : '';
-                                const modalChartUrl = absUrl(`/api/sessions/${sessionId}/files/${tacticalModalChart.filename}${API_KEY ? `?key=${encodeURIComponent(API_KEY)}${modalVParam}` : (modalVer ? `?v=${modalVer}` : '')}`);
+                                const modalChartUrl = chartLink(tacticalModalChart) || absUrl(`/api/sessions/${sessionId}/files/${chartFile(tacticalModalChart)}${API_KEY ? `?key=${encodeURIComponent(API_KEY)}${modalVParam}` : (modalVer ? `?v=${modalVer}` : '')}`);
                                 return (
                                     <img
                                         src={modalChartUrl}
@@ -1741,7 +1791,7 @@ export default function Dashboard() {
                             <div>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                                     <h3 style={{ margin: 0, fontSize: '1.15rem', color: '#f8fafc', fontWeight: 600 }}>
-                                        {activeHighlightModal.metadata?.title || (lang === 'zh' ? '战术高光镜头 (Broadcast HUD)' : 'Tactical Highlight (Broadcast HUD)')}
+                                        {localizedMessage(activeHighlightModal.metadata?.title, lang, lang === 'zh' ? '战术高光镜头 (Broadcast HUD)' : 'Tactical Highlight (Broadcast HUD)')}
                                     </h3>
                                     <span className="coach-qa-result__badge">
                                         {activeHighlightModal.event_type?.toUpperCase() || 'MOMENT'}

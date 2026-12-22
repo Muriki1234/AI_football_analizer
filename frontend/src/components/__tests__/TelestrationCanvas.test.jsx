@@ -1,5 +1,10 @@
+import { LanguageProvider } from '../../i18n/LanguageContext';
+const render = ui => {
+    localStorage.setItem('pitchlogic_app_lang', 'zh');
+    return rtlRender(<LanguageProvider>{ui}</LanguageProvider>);
+};
 import React from 'react';
-import { render, fireEvent, screen } from '@testing-library/react';
+import { render as rtlRender, fireEvent, screen } from '@testing-library/react';
 import TelestrationCanvas from '../TelestrationCanvas';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 

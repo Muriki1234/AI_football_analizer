@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, waitFor, fireEvent, act } from '@testing-library/react';
+import { cleanup, render, waitFor, fireEvent, act } from '@testing-library/react';
 import MinimapOverlay from '../MinimapOverlay';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
@@ -45,6 +45,7 @@ describe('MinimapOverlay', () => {
     });
 
     afterEach(() => {
+        cleanup();
         vi.restoreAllMocks();
     });
 

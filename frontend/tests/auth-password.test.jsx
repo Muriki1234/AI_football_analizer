@@ -1,5 +1,10 @@
+import { LanguageProvider } from '../src/i18n/LanguageContext';
+const render = ui => {
+    localStorage.setItem('pitchlogic_app_lang', 'en');
+    return rtlRender(<LanguageProvider>{ui}</LanguageProvider>);
+};
 import {beforeEach,afterEach,describe,it,expect,vi} from 'vitest';
-import {render,screen,fireEvent,waitFor,cleanup} from '@testing-library/react';
+import {render as rtlRender,screen,fireEvent,waitFor,cleanup} from '@testing-library/react';
 import {MemoryRouter,Routes,Route} from 'react-router-dom';
 const mocks=vi.hoisted(()=>({updateUser:vi.fn(),finishRecovery:vi.fn(),signOut:vi.fn()}));
 const state=vi.hoisted(()=>({user:{email:'verified@example.com'},loading:false,recovery:false}));
@@ -45,4 +50,22 @@ describe('verified email password setup',()=>{
   state.user=null;show();expect(screen.getByRole('alert')).toHaveTextContent('invalid or expired');
   expect(screen.queryByLabelText('New password')).toBeNull();expect(mocks.updateUser).not.toHaveBeenCalled();
  });
+});
+
+vi.unmock('react-icons/hi2');
+
+it('switches in place with a single button and restores the selected language', () => {
+    state.user = {email:'verified@example.com'};
+    const app = <LanguageProvider><MemoryRouter><AccountMenu /></MemoryRouter></LanguageProvider>;
+    localStorage.setItem('pitchlogic_app_lang', 'zh');
+    const view = rtlRender(app);
+    fireEvent.click(screen.getByRole('button', { name: 'English' }));
+    expect(document.documentElement.lang).toBe('en');
+    expect(view.container.textContent.replace('中文', '')).not.toMatch(/[一-鿿]/);
+    view.unmount();
+    rtlRender(app);
+    fireEvent.click(screen.getByRole('button', { name: '中文' }));
+    expect(screen.getByRole('link', { name: '修改密码' })).toBeInTheDocument();
+    expect(document.documentElement.lang).toBe('zh');
+    cleanup();
 });

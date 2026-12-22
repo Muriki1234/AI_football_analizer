@@ -19,7 +19,7 @@ const toPanoramaPoint = ([fieldX, fieldY]) => {
         model.focal * (y - model.principal[1]) / Math.hypot(dx, model.focal) - model.floor[1],
     ];
 };
-const marks10 = LANDMARKS.map((lm) => toPanoramaPoint(lm.field));
+const marks10 = LANDMARKS.map((lm) => toPanoramaPoint(lm));
 const marks6 = marks10.slice(0, 6);
 
 afterEach(cleanup);
@@ -30,8 +30,8 @@ describe('Panorama calibration', () => {
         render(<PanoramaCalibration panorama={model} onApply={onApply} onClose={vi.fn()} chinese continueToPlayers />);
         const image = screen.getByAltText('球场全景');
         vi.spyOn(image, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 960, height: 540 });
-        expect(screen.getByRole('status').textContent).toContain('左球门 · 近端门柱');
-        const apply = screen.getByRole('button', { name: /应用标定并选择球员/ });
+        expect(screen.getByRole('status').textContent).toContain('画面左边球门 · 靠近镜头的门柱底部');
+        const apply = screen.getByRole('button', { name: /应用标定.*并选择球员/ });
         expect(apply.disabled).toBe(true);
         // Clicking 7 marks is not enough (minimum is 8)
         for (const [clientX, clientY] of marks10.slice(0, 7)) fireEvent.click(image, { clientX, clientY });
@@ -62,6 +62,17 @@ describe('Panorama calibration', () => {
         expect(fit.pointCount).toBe(6);
     });
 
+    it('keeps players and ball aligned and drops off-field samples', () => {
+        const fit = fitPanorama(model, marks10);
+        const dot = { x: 300, y: 240 };
+        const data = { frames: [[dot]], ball: [[300, 240], dot, [100, 240], [NaN, 1]] };
+        const [player] = panoramaPositions(data, 0, fit, pitch);
+        expect(panoramaBallPosition(data, 0, fit, pitch)).toEqual([player.x, player.y]);
+        expect(panoramaBallPosition(data, 1, fit, pitch)).toEqual([player.x, player.y]);
+        expect(panoramaBallPosition(data, 2, fit, pitch)).toBeNull();
+        expect(panoramaBallPosition(data, 3, fit, pitch)).toBeNull();
+    });
+
     it('rejects duplicate points', () => {
         expect(fitPanorama(model, Array(8).fill([100, 100]))).toBeNull();
     });
@@ -70,13 +81,13 @@ describe('Panorama calibration', () => {
         render(<PanoramaCalibration panorama={model} onApply={vi.fn()} onClose={vi.fn()} chinese />);
         const image = screen.getByAltText('球场全景');
         vi.spyOn(image, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 960, height: 540 });
-        for (const mark of marks10.slice(0, 8)) {
-            fireEvent.click(image, { clientX: mark[0], clientY: 100 });
+        for (let i = 0; i < 8; i++) {
+            fireEvent.click(image, { clientX: 100, clientY: 100 });
         }
-        expect(screen.getByRole('alert').textContent).toContain('标定点没能对齐球场');
+        expect(screen.getByRole('alert').textContent).toContain('标记的点没能对齐球场');
         expect(screen.getByRole('button', { name: /应用标定/ }).disabled).toBe(true);
         fireEvent.click(screen.getByRole('button', { name: '重新标记' }));
         expect(screen.queryByRole('alert')).toBeNull();
-        expect(screen.getByRole('status').textContent).toContain('0 / 10');
+        expect(screen.getByRole('status').textContent).toContain('1 / 10');
     });
 });

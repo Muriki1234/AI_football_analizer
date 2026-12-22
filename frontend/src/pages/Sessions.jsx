@@ -1,3 +1,4 @@
+import { localizedMessage } from '../i18n/messages';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
@@ -167,7 +168,7 @@ export default function Sessions() {
             setSessions((prev) => prev.filter((s) => s.id !== session.id));
             toast.success(t('sessions.deleteSuccess', { name: session.fileName }));
         } catch (err) {
-            toast.error(t('sessions.deleteFailed', { error: err.message }));
+            toast.error(t('sessions.deleteFailed', { error: localizedMessage(err.message, language, t('common.error')) }));
         } finally {
             setDeleting(null);
         }
@@ -227,7 +228,7 @@ export default function Sessions() {
             {error && (
                 <p className="sessions-page__error">
                     <HiExclamationTriangle style={{ display: 'inline', marginRight: '6px' }} />
-                    {error}
+                    {localizedMessage(error, language, t('common.error'))}
                 </p>
             )}
 

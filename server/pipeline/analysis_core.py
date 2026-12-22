@@ -8,6 +8,7 @@ analysis_core.py - 核心 CV/ML 类库（Flask 版）
 """
 
 import os
+import logging
 import math
 import cv2
 
@@ -484,6 +485,7 @@ class Tracker:
                 conf = float(ds.confidence[k])
                 box = ds.xyxy[k]
                 rec = detector_ball_record(box, conf, fidx)
+                rec["detector_bbox"] = list(rec["bbox"])
                 ball_candidates.append(rec)
                 bw = float(box[2] - box[0])
                 bh = float(box[3] - box[1])
@@ -572,23 +574,34 @@ class Tracker:
                 self._last_ball_state = (fidx, cand_cx, cand_cy)
                 self._pending_ball_state = None
 
-        # Record referees separately while keeping them strictly excluded from player tracking
+        # Record referees separately while keeping them strictly excluded from player tracking.
+        # In 11v11 football there is at most 1 center referee on the pitch; broadcast-trained
+        # YOLO frequently misclassifies yellow/white grassroots players as Referee at 0.40-0.77.
+        # Only keep the single highest-confidence Referee (>= 0.78) as an excluded official, and
+        # promote lower-confidence / extra Referee boxes into player candidates so real players
+        # are not silently dropped from tracking and team assignment.
         ref_boxes_strong = []
+        promoted_ref_indices = set()
         referee_id = getattr(self, "referee_id", None)
         if referee_id is not None:
+            ref_candidates = [
+                (float(ds.confidence[k]), k, ds.xyxy[k])
+                for k in range(len(ds))
+                if ds.class_id[k] == referee_id and float(ds.confidence[k]) >= 0.35
+            ]
+            ref_candidates.sort(key=lambda item: -item[0])
             ref_idx = 1
-            for k in range(len(ds)):
-                if ds.class_id[k] == referee_id and float(ds.confidence[k]) >= 0.35:
-                    rbox = ds.xyxy[k]
-                    rconf = float(ds.confidence[k])
+            for rank, (rconf, k, rbox) in enumerate(ref_candidates):
+                if rank == 0 and rconf >= 0.775:
                     tracks["referees"][fidx][ref_idx] = {
                         "bbox": rbox.tolist(),
                         "confidence": rconf,
                         "observation_source": "detector",
                     }
-                    if rconf >= 0.50:
-                        ref_boxes_strong.append(rbox)
+                    ref_boxes_strong.append((rbox, rconf))
                     ref_idx += 1
+                else:
+                    promoted_ref_indices.add(k)
 
         # Retain all emitted candidates before winner selection. A verified boundary
         # supplies a separate ground-control pool; raw/airborne tracking is preserved.
@@ -609,15 +622,41 @@ class Tracker:
 
         # ByteTrack's second association pass needs low-confidence observations.
         # New identities still require PLAYER_CONF inside ByteTrack itself.
-        # Also suppress duplicate Player detections that strongly overlap a confident Referee box.
+        # Also suppress duplicate Player detections that strongly overlap a confident Referee box,
+        # and include promoted false-referee boxes that don't duplicate an existing player box.
         p_mask = (ds.class_id == self.player_id) & (ds.confidence > 0.10)
+        if promoted_ref_indices:
+            existing_player_idx = list(np.flatnonzero(p_mask))
+            for k in promoted_ref_indices:
+                rb = ds.xyxy[k]
+                r_area = max(0.0, float(rb[2] - rb[0])) * max(0.0, float(rb[3] - rb[1]))
+                if r_area <= 0.0:
+                    continue
+                dup = False
+                for pk in existing_player_idx:
+                    pb = ds.xyxy[pk]
+                    ix1 = max(float(pb[0]), float(rb[0]))
+                    iy1 = max(float(pb[1]), float(rb[1]))
+                    ix2 = min(float(pb[2]), float(rb[2]))
+                    iy2 = min(float(pb[3]), float(rb[3]))
+                    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                    if inter <= 0.0:
+                        continue
+                    p_area = max(0.0, float(pb[2] - pb[0])) * max(0.0, float(pb[3] - pb[1]))
+                    if inter / max(p_area + r_area - inter, 1e-6) >= 0.45:
+                        dup = True
+                        break
+                if not dup:
+                    p_mask[k] = True
         if ref_boxes_strong and np.any(p_mask):
             for k in np.flatnonzero(p_mask):
                 pb = ds.xyxy[k]
                 p_area = max(0.0, float(pb[2] - pb[0])) * max(0.0, float(pb[3] - pb[1]))
                 if p_area <= 0.0:
                     continue
-                for rb in ref_boxes_strong:
+                for rb, ref_conf in ref_boxes_strong:
+                    if ref_conf < float(ds.confidence[k]):
+                        continue
                     ix1 = max(float(pb[0]), float(rb[0]))
                     iy1 = max(float(pb[1]), float(rb[1]))
                     ix2 = min(float(pb[2]), float(rb[2]))
@@ -697,21 +736,24 @@ class Tracker:
             raw_cands = tracks.get("raw_ball_candidates")
             if raw_cands:
                 resolved = resolve_global_ball_trajectory(
-                    raw_cands, total_frames, players_tracks=tracks.get("players")
+                    raw_cands, total_frames, players_tracks=tracks.get("players"),
+                    use_foot_support=getattr(self, "use_foot_support", False),
                 )
-                if any(resolved):
-                    tracks["ball"] = resolved
+                # An empty result deliberately rejects all provisional picks.
+                tracks["ball"] = resolved
             ball_interp = BallTrajectoryPhysicsInterpolator(max_dropout_gap=9)
             tracks["ball"] = ball_interp.interpolate_ball_trajectory(tracks["ball"], total_frames)
             tracks.pop("raw_ball_candidates", None)
         except Exception:
-            pass
+            logging.getLogger(__name__).exception("Ball trajectory resolution failed")
+            raise
 
     def get_object_tracks_streamed(self, video_path: str, total_frames: int,
                                     chunk_size: int = 500,
                                     progress_callback=None,
                                     sample_frame_indices=None,
-                                    sampled_frames_out: dict = None) -> dict:
+                                    sampled_frames_out: dict = None,
+                                    tracklet_color_collector=None) -> dict:
         """流式版本：分块处理视频，ByteTrack 跨块保持连续状态。
 
         Args:
@@ -788,6 +830,8 @@ class Tracker:
                     break
                 ds = sv.Detections.from_ultralytics(det_dict[local_idx])
                 self._process_detections(ds, global_idx, tracks)
+                if tracklet_color_collector is not None:
+                    tracklet_color_collector.collect_frame(global_idx, tracks["players"][global_idx], chunk[local_idx])
 
             # ── 进度汇报 + ETA ─────────────────────────────────────────
             frames_done = min(start_idx + len(chunk), total_frames)
@@ -802,6 +846,8 @@ class Tracker:
             # ── 内存监控 + 必要时 GC ───────────────────────────────────
             _check_memory_and_gc()
 
+        if tracklet_color_collector is not None:
+            tracklet_color_collector.split_kit_changes(tracks, YOLO_DETECTION_STRIDE)
         self._interpolate_tracks(tracks, total_frames)
         return tracks
 
@@ -1433,17 +1479,9 @@ def run_merged_streaming_pipeline(video_path: str, total_frames: int,
                     ds.xyxy[:, 1] += float(y_offset)
                     ds.xyxy[:, 3] += float(y_offset)
                 tracker._process_detections(ds, global_idx, tracks)
-                if tracklet_color_collector is not None and local_idx < len(chunk):
-                    _fr_img = chunk[local_idx]
-                    for _tid, _pinfo in tracks["players"][global_idx].items():
-                        _prof = tracklet_color_collector.tracklets.get(_tid)
-                        if _prof is None or (len(_prof.samples) < 6 and (global_idx - _prof.last_frame_idx) >= 12):
-                            _bb = _pinfo.get("bbox")
-                            if _bb and len(_bb) == 4:
-                                try:
-                                    tracklet_color_collector.add_observation(global_idx, _tid, _bb, _fr_img)
-                                except Exception:
-                                    pass
+                if tracklet_color_collector is not None:
+                    tracklet_color_collector.collect_frame(
+                        global_idx, tracks["players"][global_idx], chunk[local_idx])
 
             # ── Process keypoint results ──
             for local_idx, res in zip(kpt_local, kpt_results):
@@ -1473,6 +1511,8 @@ def run_merged_streaming_pipeline(video_path: str, total_frames: int,
             _check_memory_and_gc()
 
     # Post-processing
+    if tracklet_color_collector is not None:
+        tracklet_color_collector.split_kit_changes(tracks, YOLO_DETECTION_STRIDE)
     tracker._interpolate_tracks(tracks, total_frames)
     kpts_full = _linear_fill_keypoints(sampled_kpts, total_frames)
 
@@ -2445,7 +2485,7 @@ def render_minimap_frame(frame_idx: int, tracks: dict,
                          config, hex_t1: str, hex_t2: str,
                          ball_trail: list = None,
                          pitch_bg: np.ndarray = None,
-                         fps: float = 24.0) -> np.ndarray:
+                         fps: float = 24.0, language: str = "en", control_counts=None) -> np.ndarray:
     """
     纯 OpenCV 单帧小地图渲染（不再调用 draw_pitch/draw_points_on_pitch）。
 
@@ -2506,14 +2546,14 @@ def render_minimap_frame(frame_idx: int, tracks: dict,
             if not pos or len(pos) != 2 or any(np.isnan(p) for p in pos):
                 continue
             px = _mm_p2px(pos, w, h)
-            color = bgr_t1 if info.get("team") == 1 else bgr_t2
+            color = {1: bgr_t1, 2: bgr_t2}.get(info.get("team"), (184, 163, 148))
             cv2.circle(frame, px, 10, (0, 0, 0),  -1)   # 黑边
             cv2.circle(frame, px,  8, color,       -1)   # 队伍色
 
     # ── 高亮追踪球员（金环 + 队伍色内芯）─────────────────────────────
     if tracked_pos is not None:
         tpx = _mm_p2px(tracked_pos, w, h)
-        inner = bgr_t1 if tracked_team == 1 else bgr_t2
+        inner = {1: bgr_t1, 2: bgr_t2}.get(tracked_team, (184, 163, 148))
         cv2.circle(frame, tpx, 18, (0, 215, 255), -1)   # 金色外环
         cv2.circle(frame, tpx, 12, (0,   0,   0), -1)   # 黑边
         cv2.circle(frame, tpx, 10, inner,          -1)   # 队伍色内芯
@@ -2527,15 +2567,21 @@ def render_minimap_frame(frame_idx: int, tracks: dict,
         cv2.circle(frame, bpx, 5, (255, 255, 255),  -1)  # 白球
 
     # ── 控球率角标（右上角半透明黑底）────────────────────────────────
-    ctrl = team_control[:frame_idx + 1]
-    t1c  = int(np.sum(ctrl == 1))
-    t2c  = int(np.sum(ctrl == 2))
-    tot  = t1c + t2c or 1
-    overlay = frame.copy()
-    cv2.rectangle(overlay, (w - 225, 5), (w - 5, 58), (0, 0, 0), -1)
-    cv2.addWeighted(overlay, 0.55, frame, 0.45, 0, frame)
-    cv2.putText(frame, f"T1 {t1c/tot*100:.0f}%   T2 {t2c/tot*100:.0f}%",
-                (w - 220, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
+    from .localized_media import control_badge
+    if control_counts is None:
+        ctrl = np.asarray(team_control[:frame_idx + 1])
+        t1c, t2c = int(np.sum(ctrl == 1)), int(np.sum(ctrl == 2))
+    else:
+        t1c, t2c = control_counts
+    total = frame_idx + 1
+    known = t1c + t2c
+    badge = control_badge(language, round(100 * known / total, 1),
+                          round(100 * t1c / known) if known * 10 > total * 9 else None)
+    scale = min(1., (w - 10) / badge.shape[1], (h - 10) / badge.shape[0])
+    if 0 < scale < 1:
+        badge = cv2.resize(badge, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    if scale > 0:
+        frame[5:5 + badge.shape[0], w - 5 - badge.shape[1]:w - 5] = badge
 
     # ── 时间戳（左上角）──────────────────────────────────────────────
     secs = frame_idx / max(fps, 1.0)
@@ -2617,6 +2663,9 @@ def run_segment_detection(video_path: str, start_frame: int, end_frame: int,
             # _process_detections writes to the track dict using the local frame idx
             # We need a temporary tracks view aligned to fi_local
             tracker._process_detections(ds, fi_local, raw_tracks)
+            from .assistant_official import collect_flag_signals
+            collect_flag_signals(raw_tracks["players"][fi_local], chunk[local_idx],
+                                 segment_start=start_frame)
 
         # ── Optical flow (CPU, inline) ──────────────────────────────────
         old_gray = flow_state["old_gray"]

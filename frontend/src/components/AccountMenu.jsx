@@ -8,7 +8,7 @@ import { useLanguage } from '../i18n/LanguageContext';
 
 export default function AccountMenu() {
     const { user, loading, signOut } = useAuth();
-    const { lang, setLang, t } = useLanguage();
+    const { lang, toggleLang, t } = useLanguage();
     const location = useLocation();
     const navigate = useNavigate();
     const [busy, setBusy] = useState(false);
@@ -23,47 +23,16 @@ export default function AccountMenu() {
     };
 
     const LangSwitch = (
-        <div className="lang-switcher" style={{ display: 'inline-flex', alignItems: 'center', background: 'rgba(255,255,255,0.06)', borderRadius: '16px', padding: '2px', border: '1px solid rgba(255,255,255,0.1)' }}>
-            <button
-                type="button"
-                onClick={() => setLang('zh')}
-                className={`lang-btn ${lang === 'zh' ? 'active' : ''}`}
-                style={{
-                    padding: '2px 8px',
-                    fontSize: '0.72rem',
-                    fontWeight: 600,
-                    borderRadius: '12px',
-                    border: 'none',
-                    cursor: 'pointer',
-                    background: lang === 'zh' ? '#2563eb' : 'transparent',
-                    color: lang === 'zh' ? '#ffffff' : '#94a3b8',
-                    transition: 'all 0.15s ease'
-                }}
-            >中文</button>
-            <button
-                type="button"
-                onClick={() => setLang('en')}
-                className={`lang-btn ${lang === 'en' ? 'active' : ''}`}
-                style={{
-                    padding: '2px 8px',
-                    fontSize: '0.72rem',
-                    fontWeight: 600,
-                    borderRadius: '12px',
-                    border: 'none',
-                    cursor: 'pointer',
-                    background: lang === 'en' ? '#2563eb' : 'transparent',
-                    color: lang === 'en' ? '#ffffff' : '#94a3b8',
-                    transition: 'all 0.15s ease'
-                }}
-            >EN</button>
-        </div>
+        <button type="button" className="lang-btn" onClick={toggleLang}
+            lang={lang === 'zh' ? 'en' : 'zh'}
+            style={{ padding: '6px 14px', borderRadius: 16, background: '#2563eb', color: 'white', border: 0, cursor: 'pointer' }}>
+            {lang === 'zh' ? 'English' : '中文'}
+        </button>
     );
 
-    if (loading) return null;
-
-    if (isAuthRoute) {
+    if (loading || isAuthRoute) {
         return (
-            <nav className="account-menu" aria-label="Language">
+            <nav className="account-menu" aria-label={lang === 'zh' ? '语言' : 'Language'}>
                 <div className="account-menu__left">
                     <Link to="/" className="account-menu__brand">
                         <IoFootball className="account-menu__logo-icon" />
@@ -78,7 +47,7 @@ export default function AccountMenu() {
     }
 
     return (
-        <nav className="account-menu" aria-label="Account">
+        <nav className="account-menu" aria-label={lang === 'zh' ? '账户' : 'Account'}>
             <div className="account-menu__left">
                 <Link to="/" className="account-menu__brand">
                     <IoFootball className="account-menu__logo-icon" />

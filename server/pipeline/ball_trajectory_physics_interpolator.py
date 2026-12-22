@@ -30,10 +30,61 @@ def _running_median(values: np.ndarray, window: int) -> np.ndarray:
     return out
 
 
+def _moving_foot_support(nodes, players_tracks):
+    """Rank existing candidates only. Never upgrade detector confidence or assert control."""
+    supported = set()
+    if not players_tracks:
+        return supported
+    recent = {}
+    for idx, (frame, x, y, _, bh, confidence, rec) in enumerate(nodes):
+        if (
+            frame >= len(players_tracks)
+            or confidence < 0.18
+            or rec.get("ball_role")
+            in ("spare", "not_ball", "not_match_ball", "uncertain", "unknown")
+            or rec.get("on_pitch") is False
+            or rec.get("active_play") is False
+        ):
+            continue
+        for pid, row in players_tracks[frame].items():
+            box = row.get("bbox")
+            if (
+                box is None
+                or len(box) != 4
+                or row.get("interpolated")
+                or row.get("is_estimated")
+                or row.get("on_pitch") is False
+                or row.get("observation_source") != "detector"
+            ):
+                continue
+            left, top, right, bottom = box
+            h = bottom - top
+            if (
+                h <= 0
+                or not 0.04 * h <= bh <= 0.28 * h
+                or y - bh / 2 > bottom + 0.05 * h
+            ):
+                continue
+            if math.hypot(x - (left + right) / 2, y - bottom) > 0.60 * h:
+                continue
+            history = [j for j in recent.get(pid, []) if frame - nodes[j][0] <= 12]
+            for j in history:
+                prev, px, py, _, _, conf, _ = nodes[j]
+                if (
+                    prev != frame
+                    and max(conf, confidence) >= 0.36
+                    and 0.10 * h <= math.hypot(x - px, y - py) <= h
+                ):
+                    supported.update((idx, j))
+            recent[pid] = history + [idx]
+    return supported
+
+
 def resolve_global_ball_trajectory(
     raw_candidates_by_frame: Dict[int, List[Dict[str, Any]]],
     total_frames: int,
     players_tracks: Optional[Sequence[Dict[int, Dict[str, Any]]]] = None,
+    *, use_foot_support: bool = False,
 ) -> List[Dict[int, Dict[str, Any]]]:
     """
     Globally resolve the match-ball detection sequence across all sampled frames
@@ -104,9 +155,11 @@ def resolve_global_ball_trajectory(
     fidxs_arr = np.array([n[0] for n in nodes], dtype=np.int64)
     confs_arr = np.array([n[5] for n in nodes], dtype=np.float64)
 
+    # In a camera pan the active ball can remain near screen center.
+    protected = _moving_foot_support(nodes, players_tracks) if use_foot_support else set()
     keep_mask = np.ones(len(nodes), dtype=bool)
     for i in range(len(nodes)):
-        if confs_arr[i] >= 0.48:
+        if i in protected or confs_arr[i] >= 0.48:
             continue
         dx = coords[:, 0] - coords[i, 0]
         dy = coords[:, 1] - coords[i, 1]
@@ -131,6 +184,44 @@ def resolve_global_ball_trajectory(
                         dominated_frames += 1
         if dominated_frames >= 2:
             keep_mask[i] = False
+
+    # 3b. Suppress chronic stationary spare balls (e.g. a spare ball sitting motionless
+    # beside the goal/touchline for >=2s with near-zero spread <=12px), EVEN IF its
+    # detector confidence is high (>0.50), ONLY when another ball candidate co-occurs
+    # simultaneously in the same time window (>45px away on >=3 frames). This preserves
+    # genuine dead-ball restarts (free kicks / corners) where the single match ball sits
+    # still before being kicked.
+    active_idx = np.flatnonzero(keep_mask)
+    if len(active_idx) >= 8:
+        checked_static = set()
+        for idx_i in active_idx:
+            if not keep_mask[idx_i] or idx_i in protected or idx_i in checked_static:
+                continue
+            dx = coords[active_idx, 0] - coords[idx_i, 0]
+            dy = coords[active_idx, 1] - coords[idx_i, 1]
+            local_mask = (dx * dx + dy * dy) <= (12.0 * 12.0)
+            cluster = active_idx[local_mask]
+            if len(cluster) < 8:
+                continue
+            c_min_f = int(fidxs_arr[cluster].min())
+            c_max_f = int(fidxs_arr[cluster].max())
+            if c_max_f - c_min_f < 54:
+                continue
+            ptp_x = float(np.ptp(coords[cluster, 0]))
+            ptp_y = float(np.ptp(coords[cluster, 1]))
+            if max(ptp_x, ptp_y) > 12.0:
+                continue
+            # Require simultaneous co-occurrence of another ball (>45px away) during the
+            # same [c_min_f, c_max_f] window so single-ball restarts are never suppressed.
+            far_in_window = active_idx[
+                ((dx * dx + dy * dy) > (45.0 * 45.0))
+                & (fidxs_arr[active_idx] >= c_min_f)
+                & (fidxs_arr[active_idx] <= c_max_f)
+            ]
+            if len(np.unique(fidxs_arr[far_in_window])) >= 3:
+                if not any(int(c) in protected for c in cluster):
+                    keep_mask[cluster] = False
+            checked_static.update(int(c) for c in cluster)
 
     surviving = [nodes[i] for i in range(len(nodes)) if keep_mask[i]]
     if not surviving:
@@ -160,12 +251,13 @@ def resolve_global_ball_trajectory(
                 has_kin_partner[j] = True
 
     # 4. Global DAG Dynamic Programming over surviving detection nodes
+    supported = {j for j, i in enumerate(np.flatnonzero(keep_mask)) if i in protected} if protected else set()
     dp_score = [-1e9] * m
     dp_prev = [-1] * m
 
     for i in range(m):
         fi, xi, yi, _, _, ci, _ = surviving[i]
-        node_val = ci - 0.22
+        node_val = ci - 0.22 + (0.32 if i in supported else 0.0)
         # Starting a track cold requires confident detection or strong kinematic pair support
         if ci >= 0.44 or has_kin_partner[i]:
             dp_score[i] = max(0.01, node_val)
@@ -406,6 +498,15 @@ class BallTrajectoryPhysicsInterpolator:
                 if math.hypot(n_cx - c_cx, n_cy - c_cy) / dt_n <= self.max_physical_speed_px_per_frame:
                     ok_next = True
 
+            # An isolated false positive immediately after acquisition must not
+            # discard the first valid endpoint. Require a reachable third sample.
+            if not filtered_fidxs and not ok_next and idx + 2 < len(sorted_fidxs):
+                later = sorted_fidxs[idx + 2]
+                dt = later - curr_fi
+                distance = math.hypot(observations[later][0] - c_cx, observations[later][1] - c_cy)
+                ok_next = (dt <= self.max_dropout_gap and distance <= self.max_bridge_distance_px
+                           and distance <= dt * self.max_physical_speed_px_per_frame)
+
             # Keep if kinematically connected on at least one side, OR high-conf standalone after long gap
             conf = float(observations[curr_fi][4].get("confidence", 0.6))
             long_gap_prev = (not filtered_fidxs) or ((curr_fi - filtered_fidxs[-1]) > self.max_dropout_gap)
@@ -476,6 +577,7 @@ class BallTrajectoryPhysicsInterpolator:
                                 round(float(cy + avg_h / 2.0), 2),
                             ],
                             "interpolated": True,
+                            "is_estimated": True,
                             "observation_source": "ballistic_interpolation",
                         }
 

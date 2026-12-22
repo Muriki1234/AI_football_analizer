@@ -1,3 +1,4 @@
+import { localizedMessage } from '../i18n/messages';
 import { useEffect, useState } from 'react';
 import { Link, Navigate, useLocation } from 'react-router-dom';
 import { HiEnvelope, HiLockClosed, HiEye, HiEyeSlash } from 'react-icons/hi2';
@@ -80,12 +81,10 @@ export default function Login() {
             setChallenge({ target, signup: method === 'signup' });
             setPassword(''); setConfirmation(''); setCode('');
             // Supabase deliberately hides whether an address already has an account.
-            setNotice(method === 'signup'
-                ? (language === 'zh' ? '验证码已发送至邮箱，请检查收件箱与垃圾邮件箱。若已有账号，请返回密码登录。' : 'Check your inbox and spam folder for a confirmation code. Already registered? Return to password sign-in.')
-                : (language === 'zh' ? '验证码已发送，请检查收件箱与垃圾邮件箱。' : 'Code sent. Check your inbox and spam folder.'));
+            setNotice(method);
             startCooldown();
         } catch (e) {
-            setError(authErrorMessage(e));
+            setError(authErrorMessage(e, language));
             if (e.status === 429) startCooldown();
         } finally { setBusy(false); }
     };
@@ -110,10 +109,10 @@ export default function Login() {
                 }
                 const result = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), { redirectTo: `${window.location.origin}/reset-password` });
                 if (result.error) throw result.error;
-                setNotice(language === 'zh' ? '若该邮箱存在账号，我们已发送重置密码邮件。' : 'If an account exists for this email, we have sent password reset instructions.');
+                setNotice('forgot');
                 startCooldown();
             }
-        } catch (e) { setError(authErrorMessage(e)); if (e.status === 429) startCooldown(); }
+        } catch (e) { setError(authErrorMessage(e, language)); if (e.status === 429) startCooldown(); }
         finally { setBusy(false); }
     };
 
@@ -139,6 +138,9 @@ export default function Login() {
                     ? (language === 'zh' ? '我们将向您的邮箱发送重置指引' : 'We will email you reset instructions')
                     : (language === 'zh' ? '使用邮箱验证码快速登录或创建账号' : 'Sign in or create an account with an email code');
 
+    const noticeText = notice === 'forgot' ? (language === 'zh' ? '若该邮箱存在账号，我们已发送重置密码邮件。' : 'If an account exists for this email, we have sent password reset instructions.') : notice === 'signup'
+                ? (language === 'zh' ? '验证码已发送至邮箱，请检查收件箱与垃圾邮件箱。若已有账号，请返回密码登录。' : 'Check your inbox and spam folder for a confirmation code. Already registered? Return to password sign-in.')
+                : (language === 'zh' ? '验证码已发送，请检查收件箱与垃圾邮件箱。' : 'Code sent. Check your inbox and spam folder.');
     return <main className="login-page">
         <div className="bg-grid" />
         <div className="login-orb login-orb--1" /><div className="login-orb login-orb--2" />
@@ -146,12 +148,12 @@ export default function Login() {
             <Link className="login-card__logo" to="/"><IoFootball className="login-card__logo-icon" /><span>FootNova AI</span></Link>
             <h1 className="login-card__title" id="login-title">{titleText}</h1>
             <p className="login-card__subtitle">{subtitleText}</p>
-            {!challenge && ['password', 'email'].includes(method) && <div className="login-methods" role="group" aria-label="Sign-in method">
+            {!challenge && ['password', 'email'].includes(method) && <div className="login-methods" role="group" aria-label={language === 'zh' ? '登录方式' : 'Sign-in method'}>
                 <button type="button" aria-pressed={method === 'password'} disabled={busy} onClick={() => switchMethod('password')}><HiLockClosed /> {t('auth.methodPassword')}</button>
                 <button type="button" aria-pressed={method === 'email'} disabled={busy} onClick={() => switchMethod('email')}><HiEnvelope /> {t('auth.methodOtp')}</button>
             </div>}
-            {(error || restoreError) && <p className="auth-message auth-message--error" role="alert">{error || restoreError}</p>}
-            {notice && <p className="auth-message" role="status">{notice}</p>}
+            {(error || restoreError) && <p className="auth-message auth-message--error" role="alert">{localizedMessage(error || restoreError, language, t('common.error'))}</p>}
+            {notice && <p className="auth-message" role="status">{noticeText}</p>}
             {configError && <p className="auth-message auth-message--error" role="alert">{language === 'zh' ? '无法加载登录方式配置。' : 'Unable to load sign-in methods.'} <button type="button" className="auth-link" onClick={() => { setConfigError(false); setConfigAttempt((n) => n + 1); }}>{language === 'zh' ? '重试' : 'Try again'}</button></p>}
             {!challenge && needsEmail && config && !otpAvailable && <p className="auth-message" role="status">{language === 'zh' ? '邮箱验证码服务暂不可用。已有账号用户请使用密码登录。' : 'Email verification is not available yet. Existing customers can sign in with their password.'}</p>}
             <form className="login-form" onSubmit={submit}>

@@ -474,5 +474,6 @@ class TurnoverTransitionSpotter:
         ax.set_title(title, color="white", fontsize=13, fontweight="bold", pad=15)
 
         plt.tight_layout()
-        plt.savefig(str(output_path), dpi=150, bbox_inches="tight")
+        from server.pipeline.localized_media import save_chart
+        save_chart(fig, str(output_path), dpi=150, bbox_inches="tight")
         plt.close()

@@ -221,5 +221,6 @@ class SprintBurstDebouncer:
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         plt.tight_layout()
-        plt.savefig(str(output_path), dpi=150, bbox_inches="tight", facecolor=BG)
+        from server.pipeline.localized_media import save_chart
+        save_chart(fig, str(output_path), dpi=150, bbox_inches="tight", facecolor=BG)
         plt.close()

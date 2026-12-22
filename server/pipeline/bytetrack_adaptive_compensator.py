@@ -65,6 +65,7 @@ class AdaptiveByteTracker:
         # lost_track_buffer = target_steps
         self.step_buffer = target_steps
 
+        self._previous_strong = None
         self.tracker = sv.ByteTrack(
             track_activation_threshold=self.track_activation_threshold,
             lost_track_buffer=self.step_buffer,
@@ -84,10 +85,40 @@ class AdaptiveByteTracker:
 
     def update_with_detections(self, detections: sv.Detections) -> sv.Detections:
         """Proxies detection updates to the tuned ByteTrack instance."""
+        previous = self._previous_strong
+        self._previous_strong = None
         if detections is None or len(detections) == 0:
-            empty_ds = sv.Detections.empty()
-            return self.tracker.update_with_detections(empty_ds)
-        return self.tracker.update_with_detections(detections)
+            return self.tracker.update_with_detections(sv.Detections.empty())
+        scores = detections.confidence
+        threshold = self.track_activation_threshold
+        self._previous_strong = detections.xyxy[scores >= threshold + .1].copy()
+        weak = (scores > .10) & (scores < threshold)
+        if previous is None or not len(previous) or not weak.any() or threshold < .27:
+            return self.tracker.update_with_detections(detections)
+
+        # ByteTrack excludes unconfirmed tracks from its low-score pass. Permit
+        # one unambiguous continuation, below the new-track threshold. Keep
+        # actual detector scores for downstream filtering and audit.
+        boxes = detections.xyxy
+        lo = np.maximum(boxes[:, None, :2], previous[:, :2])
+        hi = np.minimum(boxes[:, None, 2:], previous[:, 2:])
+        overlap = np.prod(np.maximum(0, hi-lo), axis=2)
+        areas = np.prod(boxes[:, 2:]-boxes[:, :2], axis=1)
+        prev_areas = np.prod(previous[:, 2:]-previous[:, :2], axis=1)
+        iou = overlap / np.maximum(1e-6, areas[:, None]+prev_areas-overlap)
+        near = iou >= .5
+        eligible = weak & (near.sum(axis=1) == 1) & (
+            (iou >= .85) & (near.sum(axis=0) == 1)).any(axis=1)
+        if not eligible.any():
+            return self.tracker.update_with_detections(detections)
+        proxy = detections[np.arange(len(detections))]
+        proxy.confidence = scores.copy()
+        proxy.confidence[eligible] = threshold + .09
+        proxy.data["_raw_score"] = scores.copy()
+        result = self.tracker.update_with_detections(proxy)
+        if "_raw_score" in result.data:
+            result.confidence = result.data.pop("_raw_score")
+        return result
 
     def reset(self) -> None:
         """Resets tracker state."""
@@ -99,72 +130,34 @@ def interpolate_sparse_tracks(
     total_frames: int,
     max_gap_frames: int = 30,
 ) -> List[Dict[int, Dict[str, Any]]]:
-    """
-    Vectorized NumPy interpolation for bounding boxes between sampled detection frames.
-    Fills in intermediate bounding box coordinates for each track ID.
-    """
-    id_observations: Dict[int, Dict[str, List]] = {}
-    for fi, frame_dict in enumerate(tracks_by_frame):
-        if not frame_dict:
-            continue
-        for tid, item in frame_dict.items():
-            bbox = item.get("bbox")
-            if bbox and len(bbox) == 4 and bbox[2] > bbox[0] and bbox[3] > bbox[1]:
-                if tid not in id_observations:
-                    id_observations[tid] = {"frames": [], "bboxes": [], "meta": {}}
-                id_observations[tid]["frames"].append(fi)
-                id_observations[tid]["bboxes"].append(bbox)
-                for k, v in item.items():
-                    if k != "bbox":
-                        id_observations[tid]["meta"][k] = v
-
-    output_tracks: List[Dict[int, Dict[str, Any]]] = [{} for _ in range(total_frames)]
-
-    for tid, obs in id_observations.items():
-        f_arr = np.array(obs["frames"], dtype=int)
-        if len(f_arr) == 0:
-            continue
-        if len(f_arr) == 1:
-            fi = f_arr[0]
-            if 0 <= fi < total_frames:
-                entry = {"bbox": obs["bboxes"][0]}
-                entry.update(obs["meta"])
-                output_tracks[fi][tid] = entry
-            continue
-
-        b_arr = np.array(obs["bboxes"], dtype=np.float32)
-
-        for seg_idx in range(len(f_arr) - 1):
-            f_start = f_arr[seg_idx]
-            f_end = f_arr[seg_idx + 1]
-            gap = f_end - f_start
-
-            if gap <= 0:
+    """Keep each detection intact. Only infer geometry between close observations."""
+    output = [{} for _ in range(total_frames)]
+    previous = {}
+    for frame, detections in enumerate(tracks_by_frame):
+        if frame >= total_frames:
+            break
+        for tid, item in (detections or {}).items():
+            box = item.get("bbox")
+            if (box is None or len(box) != 4 or not np.isfinite(box).all()
+                    or box[2] <= box[0] or box[3] <= box[1]):
                 continue
-
-            if gap > max_gap_frames:
-                if 0 <= f_start < total_frames:
-                    entry = {"bbox": b_arr[seg_idx].tolist()}
-                    entry.update(obs["meta"])
-                    output_tracks[f_start][tid] = entry
-                continue
-
-            target_f = np.arange(f_start, f_end + 1)
-            valid_mask = (target_f >= 0) & (target_f < total_frames)
-            target_f = target_f[valid_mask]
-
-            if len(target_f) == 0:
-                continue
-
-            alpha = (target_f - f_start) / float(gap)
-            b_start = b_arr[seg_idx]
-            b_end = b_arr[seg_idx + 1]
-
-            interp_boxes = (1.0 - alpha[:, None]) * b_start[None, :] + alpha[:, None] * b_end[None, :]
-
-            for fi, box in zip(target_f, interp_boxes):
-                entry = {"bbox": [float(round(coord, 2)) for coord in box]}
-                entry.update(obs["meta"])
-                output_tracks[fi][tid] = entry
-
-    return output_tracks
+            output[frame][tid] = dict(item, bbox=list(box))
+            if tid in previous:
+                start = previous[tid]
+                gap = frame - start
+                if 1 < gap <= max_gap_frames:
+                    left = output[start][tid]
+                    for i in range(start + 1, frame):
+                        t = (i - start) / gap
+                        entry = {
+                            "bbox": [round(float(a + t * (b - a)), 2)
+                                     for a, b in zip(left["bbox"], box)],
+                            "interpolated": True,
+                            "observation_source": "track_interpolation",
+                        }
+                        for key in ("track_id", "class_id", "team"):
+                            if key in item and item[key] == left.get(key):
+                                entry[key] = item[key]
+                        output[i][tid] = entry
+            previous[tid] = frame
+    return output

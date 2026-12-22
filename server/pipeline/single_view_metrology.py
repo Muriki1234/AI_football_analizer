@@ -213,6 +213,73 @@ def estimate_background_camera_affine_steps(
     return steps
 
 
+def _stable_view(players, steps, stride, original):
+    """Map feet into a shared view and refit height there, without altering image boxes."""
+    n = len(players)
+    if not steps or stride < 1 or n <= stride:
+        return None
+    w, h = original.frame_w, original.frame_h
+    center = np.array([w / 2, h / 2, 1.0])
+    inverse = np.empty((n, 3, 3), dtype=np.float64)
+    inverse[0] = np.eye(3)
+    last = 0
+    for i in range(stride, n, stride):
+        if i not in steps:
+            return None
+        m = np.asarray(steps[i], dtype=float)
+        if (
+            m.shape != (2, 3)
+            or not np.isfinite(m).all()
+            or not 0.96 < np.linalg.det(m[:, :2]) < 1.04
+        ):
+            return None
+        if np.linalg.norm(m @ center - center[:2]) > 0.15 * w:
+            return None
+        current = inverse[last] @ np.linalg.inv(np.vstack([m, [0, 0, 1]]))
+        if not 0.4 < current[0, 0] < 2.5 or abs(current[1, 0]) > 0.2:
+            return None
+        for j in range(1, stride + 1):
+            inverse[last + j] = inverse[last] + (current - inverse[last]) * (j / stride)
+        last = i
+    inverse[last + 1 :] = inverse[last]
+    centers = (inverse @ center)[:, :2]
+    if np.ptp(centers[:, 0]) > 5 * w or np.ptp(centers[:, 1]) > h:
+        return None
+    # Use median zoom and camera center to avoid privileging the opening shot.
+    scale = 1 / np.median(inverse[:, 0, 0])
+    maps = inverse[:, :2, :] * scale
+    maps[:, :, 2] += center[:2] - scale * np.median(centers, axis=0)
+    sampled = [{} for _ in range(n)]
+    for i in range(0, n, max(1, n // 60)):
+        for pid, row in players[i].items():
+            b = row.get("bbox")
+            if not b or len(b) != 4:
+                continue
+            l, t, r, bottom = b
+            x, y = maps[i] @ [(l + r) / 2, bottom, 1]
+            factor = maps[i, 0, 0]
+            half = (r - l) * 0.5 * factor
+            sampled[i][pid] = {
+                "bbox": [x - half, y - factor * (bottom - t), x + half, y]
+            }
+    refit = calibrate_single_view_metrology({"players": sampled}, w, h)
+    if (
+        refit is None
+        or refit.height_model.r2 <= original.height_model.r2
+        or refit.height_model.median_rel_err
+        >= 0.9 * original.height_model.median_rel_err
+    ):
+        return None
+    return maps, refit
+
+
+def _project_foot(calib, maps, pan, fi, x, y):
+    if maps is None:
+        return calib.image_to_ground_xz(x - pan[fi], y)
+    u, v = maps[fi] @ [x, y, 1.0]
+    return calib.image_to_ground_xz(u, v)
+
+
 def apply_single_view_metrology_fallback(
     tracks: dict,
     fps: float,
@@ -223,6 +290,7 @@ def apply_single_view_metrology_fallback(
     cam_stride: int = 3,
     min_uncalibrated_ratio: float = 0.50,
     max_speed_kmh: float = 36.0,
+    stabilize_view: bool = False,
 ) -> Dict[str, Any]:
     """
     Populate reduced-accuracy physical speed, distance, and perspective-rectified
@@ -230,7 +298,7 @@ def apply_single_view_metrology_fallback(
 
     Only activates if at least `min_uncalibrated_ratio` of player-bearing frames
     lack `position_transformed` (or when called directly on uncalibrated tracks).
-    Never overwrites existing homography-projected frames.
+    If activated, it replaces sparse projections to keep all objects in the same space.
     """
     players_tracks = tracks.get("players")
     if not players_tracks:
@@ -297,20 +365,23 @@ def apply_single_view_metrology_fallback(
         else:
             cum_du_px[fk] = cum_du_px[fk - 1]
 
+    # Keep speed integration in the original camera frame. Only the pitch
+    # projection uses the refitted geometry, shared by every object class.
+    stable = _stable_view(players_tracks, camera_steps, cam_stride, calib) if stabilize_view else None
+    maps, projection = stable if stable is not None else (None, calib)
     # 2. Compute pan-compensated perspective-rectified ground coordinates (true physical meters)
     all_xz: List[Tuple[float, float]] = []
     frame_xz: List[Dict[int, Tuple[float, float]]] = [{} for _ in range(n_frames)]
     for fi, row in enumerate(players_tracks):
         if not row:
             continue
-        du = float(cum_du_px[fi])
         for tid, info in row.items():
             b = info.get("bbox")
             if not b or len(b) != 4:
                 continue
             fx = (float(b[0]) + float(b[2])) * 0.5
             fy = float(b[3])
-            xz = calib.image_to_ground_xz(fx - du, fy)
+            xz = _project_foot(projection, maps, cum_du_px, fi, fx, fy)
             if xz is not None:
                 frame_xz[fi][tid] = xz
                 all_xz.append(xz)
@@ -399,7 +470,6 @@ def apply_single_view_metrology_fallback(
         for fi, row in enumerate(obj_tracks[:n_frames]):
             if not row:
                 continue
-            du = float(cum_du_px[fi])
             for oid, info in row.items():
                 if not info or ("position_transformed" in info and not replace_sparse):
                     continue
@@ -408,7 +478,7 @@ def apply_single_view_metrology_fallback(
                     continue
                 fx = (float(b[0]) + float(b[2])) * 0.5
                 fy = float(b[3])
-                xz = calib.image_to_ground_xz(fx - du, fy)
+                xz = _project_foot(projection, maps, cum_du_px, fi, fx, fy)
                 if xz is None:
                     continue
                 px_m, py_m = _xz_to_pitch_m(xz[0], xz[1])
@@ -496,8 +566,12 @@ def apply_single_view_metrology_fallback(
         "updated_points": updated_points,
         "ball_projected_frames": ball_projected,
         "metric_scale_factor": round(fit_scale, 3),
+        "view_stabilized": maps is not None,
+        "projection_r2": round(projection.height_model.r2, 4),
         "_context": {
             "calib": calib,
+            "projection": projection,
+            "view_maps": maps,
             "per_frame_affine": per_frame_affine,
             "cum_du_px": cum_du_px,
             "x_med": x_med,
@@ -593,8 +667,9 @@ def project_target_kinematics_metrology(
     raw_pitch_pts: List[Tuple[int, float, float]] = []
     n_cum = len(cum_du_px)
     for fi, fx, fy in smooth_feet:
-        du = float(cum_du_px[fi]) if 0 <= fi < n_cum else (float(cum_du_px[-1]) if n_cum > 0 else 0.0)
-        xz = calib.image_to_ground_xz(fx - du, fy)
+        if not 0 <= fi < n_cum:
+            continue
+        xz = _project_foot(ctx.get("projection", calib), ctx.get("view_maps"), cum_du_px, fi, fx, fy)
         if xz is None:
             continue
         px_m = float(np.clip(52.5 + (xz[0] - x_med) * fit_scale, 1.0, 104.0))
@@ -717,3 +792,63 @@ def project_target_kinematics_metrology(
         "sprints_unavailable_reason": None,
     }
     return target_positions, summary
+
+
+def stabilized_map_export(
+    tracks, tracked_bboxes, target_positions, fps, width, height, steps
+):
+    """Use one reference for a fallback map, without modifying analytics inputs."""
+    if not steps or len(steps) < (len(tracks["players"]) - 1) // 3:
+        return tracks, target_positions
+    if any(
+        row.get("scene_cut") or row.get("continuity_break")
+        for kind in ("players", "ball")
+        for group in tracks.get(kind, ())
+        for row in group.values()
+    ):
+        return tracks, target_positions
+    # Keep the projection private to the export. Do not copy model intermediates,
+    # full frames, detector pools or unrelated player features.
+    view = {}
+    for kind in ("players", "ball"):
+        view[kind] = [
+            {
+                pid: {
+                    key: row[key]
+                    for key in (
+                        "bbox",
+                        "team",
+                        "has_ball",
+                        "panorama_outside",
+                        "observation_source",
+                        "interpolated",
+                        "source_frame",
+                        "is_estimated",
+                        "confidence",
+                    )
+                    if key in row
+                }
+                for pid, row in group.items()
+            }
+            for group in tracks.get(kind, ())
+        ]
+    info = apply_single_view_metrology_fallback(
+        view, fps, width, height, camera_steps=steps, stabilize_view=True
+    )
+    if not info.get("view_stabilized"):
+        return tracks, target_positions
+    for kind in ("players", "ball"):
+        if any(
+            "position_minimap" in original
+            and "position_minimap" not in view[kind][i][pid]
+            for i, group in enumerate(tracks.get(kind, ()))
+            for pid, original in group.items()
+        ):
+            return tracks, target_positions
+    if target_positions:
+        target, _ = project_target_kinematics_metrology(tracked_bboxes, info, fps=fps)
+        if not target_positions.keys() <= target.keys():
+            return tracks, target_positions
+        target_positions = target
+    view["map_projection"] = "stabilized_single_view"
+    return view, target_positions

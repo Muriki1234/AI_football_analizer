@@ -61,6 +61,8 @@ except ImportError:
     plt = sns = None
 
 from .session_manager import SessionManager
+from .observed_control import estimate_team_control
+from .assistant_official import excluded_controllers, screen_assistant_officials
 from .analysis_core import (
     Tracker,
     CameraMovementEstimator,
@@ -74,7 +76,7 @@ from .analysis_core import (
     ViewTransformer,
     AccurateSpeedEstimator,
     TeamAssigner,
-    SmartBallPossessionDetector,
+    YOLO_DETECTION_STRIDE,
     save_video,
     bgr_to_hex,
     render_minimap_frame,
@@ -316,14 +318,16 @@ def detect_frame_players(session_id: str, session: dict, frame_idx: int,
         if referee_class_id is not None:
             for k, cid in enumerate(cls_ids):
                 if int(cid) == referee_class_id and float(confs[k]) >= 0.35:
-                    ref_boxes.append(boxes_xyxy[k])
+                    ref_boxes.append((boxes_xyxy[k], float(confs[k])))
 
-        def _overlaps_referee(box):
+        def _overlaps_referee(box, confidence):
             if not ref_boxes:
                 return False
             x1, y1, x2, y2 = box
             area_a = max(1e-6, (x2 - x1) * (y2 - y1))
-            for rx1, ry1, rx2, ry2 in ref_boxes:
+            for (rx1, ry1, rx2, ry2), ref_conf in ref_boxes:
+                if ref_conf < confidence:
+                    continue
                 ix1, iy1 = max(x1, rx1), max(y1, ry1)
                 ix2, iy2 = min(x2, rx2), min(y2, ry2)
                 inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
@@ -340,7 +344,7 @@ def detect_frame_players(session_id: str, session: dict, frame_idx: int,
         for k in order:
             if int(cls_ids[k]) != player_class_id:
                 continue
-            if _overlaps_referee(boxes_xyxy[k]):
+            if _overlaps_referee(boxes_xyxy[k], float(confs[k])):
                 continue
             player_no += 1
             x1, y1, x2, y2 = boxes_xyxy[k].tolist()
@@ -587,8 +591,6 @@ def _yolo_parallel_worker(args: dict) -> str:
     cam_obj.add_adjust_positions_to_tracks(raw_tracks, cam_mov)
     vt = ViewTransformer()
     vt.add_transformed_position_to_tracks(raw_tracks, kps, image_size=args.get("image_size"))
-    # Interpolate ball within segment (cross-segment gaps handled after merge)
-    raw_tracks["ball"] = tracker_obj.interpolate_ball_positions(raw_tracks["ball"])
 
     out_path = output_dir / f"yolo_partial_{seg_idx}.pkl"
     with open(out_path, "wb") as f:
@@ -685,6 +687,10 @@ def _run_yolo_parallel(video_path: str, total_frames: int, n_segs: int,
         for key in ("players", "referees", "ball"):
             for i, fd in enumerate(seg_tracks[key]):
                 if start + i < total_frames:
+                    if key == "ball":
+                        for ball in fd.values():
+                            if ball.get("source_frame") == i:
+                                ball["source_frame"] = start + i
                     merged_tracks[key][start + i] = fd
         for i, cm in enumerate(seg_cam):
             if start + i < total_frames:
@@ -943,6 +949,30 @@ def run_samurai_tracking_multi(session_id: str, session: dict,
 # 阶段 2：全局 YOLO 分析（所有按需功能的数据基础）
 # ═══════════════════════════════════════════════════════════════════════
 
+def _stitch_players(tracks, classifier):
+    from .tracklet_stitcher import stitch_fragmented_tracklets
+    colors = {}
+    if classifier is not None:
+        colors = {pid: profile.get_aggregate_lab() for pid, profile in classifier.tracklets.items()}
+    result = stitch_fragmented_tracklets(tracks, max_gap_frames=45, max_interp_gap=12,
+                                         tracklet_lab_colors=colors,
+                                         kit_teams=getattr(classifier, "stitch_teams", None))
+    if not result["merges_performed"]:
+        return
+    log.info("Stitched player IDs %s -> %s", result["ids_before"], result["ids_after"])
+    if classifier is not None:
+        merged = {}
+        for pid, profile in classifier.tracklets.items():
+            canonical = result["id_mapping"].get(pid, pid)
+            if canonical not in merged:
+                profile.track_id = canonical
+                merged[canonical] = profile
+            else:
+                for sample in profile.samples:
+                    merged[canonical].add_sample(sample)
+        classifier.tracklets = merged
+
+
 def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
     """
     流水线：读取视频 → YOLO检测 → 摄像机补偿 → 关键点/透视变换
@@ -1087,8 +1117,8 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                     yolo_path, kpt_path, output_dir, fps,
                     progress_callback=_merge_progress, image_size=(_vid_w, _vid_h),
                 )
-                # Ball interpolation across segment boundaries
-                tracks["ball"] = tracker.interpolate_ball_positions(tracks["ball"])
+                # Segments already resolved their own ball tracks before projection.
+                # Do not smooth again or connect independent segment endpoints.
                 # 2D position interpolation across segment boundaries
                 vt_main = ViewTransformer()
                 vt_main.interpolate_2d_positions(tracks)
@@ -1153,36 +1183,7 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                     sampled_frames_out=team_sample_frames,
                     tracklet_color_collector=_live_color_clf,
                 )
-                tracks["ball"] = tracker.interpolate_ball_positions(tracks["ball"])
-                # Stitch fragmented ByteTrack IDs before 2D pitch projection
-                try:
-                    from .tracklet_stitcher import stitch_fragmented_tracklets
-                    _lab_map = {}
-                    if _live_color_clf is not None:
-                        for _tid, _prof in _live_color_clf.tracklets.items():
-                            _agg = _prof.get_aggregate_lab()
-                            if _agg is not None:
-                                _lab_map[_tid] = _agg
-                    _stitch_info = stitch_fragmented_tracklets(
-                        tracks, max_gap_frames=45, max_interp_gap=12,
-                        tracklet_lab_colors=_lab_map if _lab_map else None,
-                    )
-                    if _stitch_info.get("merges_performed", 0) > 0:
-                        print(f"[INFO] Tracklet Re-ID stitcher merged {_stitch_info['ids_before']}->{_stitch_info['ids_after']} IDs")
-                        if _live_color_clf is not None:
-                            _id_map = _stitch_info["id_mapping"]
-                            _merged_tracklets = {}
-                            for _old_tid, _prof in _live_color_clf.tracklets.items():
-                                _canon = _id_map.get(_old_tid, _old_tid)
-                                if _canon not in _merged_tracklets:
-                                    _merged_tracklets[_canon] = _prof
-                                    _prof.track_id = _canon
-                                else:
-                                    for _s in _prof.samples:
-                                        _merged_tracklets[_canon].add_sample(_s)
-                            _live_color_clf.tracklets = _merged_tracklets
-                except Exception as _st_exc:
-                    print(f"[WARN] Tracklet stitching skipped: {_st_exc}")
+                _stitch_players(tracks, _live_color_clf)
                 tracker.add_position_to_tracks(tracks)
                 if cam and enable_opt_flow:
                     cam.add_adjust_positions_to_tracks(tracks, cam_mov)
@@ -1205,6 +1206,7 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                 team_sample_frames.clear()
                 if _live_color_clf is not None:
                     _live_color_clf.tracklets.clear()
+                tracker = Tracker(yolo_path)
                 _t = _time.perf_counter()
 
         if not parallel_ok and (not use_merged or not merged_ok):
@@ -1213,15 +1215,9 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
             tracks = tracker.get_object_tracks_streamed(
                 video_path, total, progress_callback=_merge_progress,
                 sample_frame_indices=team_sample_indices,
-                sampled_frames_out=team_sample_frames)
-            tracks["ball"] = tracker.interpolate_ball_positions(tracks["ball"])
-            try:
-                from .tracklet_stitcher import stitch_fragmented_tracklets
-                _stitch_info = stitch_fragmented_tracklets(tracks, max_gap_frames=45, max_interp_gap=12)
-                if _stitch_info.get("merges_performed", 0) > 0:
-                    print(f"[INFO] Tracklet Re-ID stitcher merged {_stitch_info['ids_before']}->{_stitch_info['ids_after']} IDs")
-            except Exception as _st_exc:
-                print(f"[WARN] Tracklet stitching skipped: {_st_exc}")
+                sampled_frames_out=team_sample_frames,
+                tracklet_color_collector=_live_color_clf)
+            _stitch_players(tracks, _live_color_clf)
             tracker.add_position_to_tracks(tracks)
             _bench("yolo_detection", _t)
             print(f"[INFO] Captured {len(team_sample_frames)}/{len(team_sample_indices)} "
@@ -1259,10 +1255,18 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                 from .field_panorama import apply_prepared_panorama_calibration
                 _t_pan = _time.perf_counter()
                 _pan_cal = apply_prepared_panorama_calibration(
-                    video_path, tracks, _prepared_pan, stride=3, max_stale_frames=18,
+                    video_path, tracks, _prepared_pan, stride=3, max_stale_frames=3,
                 )
                 if _pan_cal.get("applied"):
-                    target_homographies = _pan_cal["frame_homographies"]
+                    # Preserve automatic coverage only when both coordinate systems agree.
+                    from .field_panorama import merge_pitch_homographies
+                    target_homographies = merge_pitch_homographies(
+                        _pan_cal["frame_homographies"], target_homographies, tracks["players"])
+                    # Keep raw detections in the audit, not spectators in team voting or statistics.
+                    for frame_players in tracks["players"]:
+                        for pid in list(frame_players):
+                            if frame_players[pid].get("panorama_outside"):
+                                del frame_players[pid]
                     ViewTransformer().interpolate_2d_positions(tracks)
                     print(
                         f"[PANORAMA_CAL] Applied manual FIFA calibration to all tracks & target_homographies: "
@@ -1335,7 +1339,7 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                 if _tci:
                     print(f"[INFO] Team colors initialized from {_init_colors} color samples")
                 else:
-                    print("[WARN] Team color initialization failed — all players assigned to team 1")
+                    print("[WARN] Team color initialization failed — team assignments unavailable")
 
                 _pfd: dict = {}  # player_final_team
                 _perceptual_classifier = None
@@ -1349,12 +1353,12 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                         if (_live_color_clf is not None and len(_live_color_clf.tracklets) >= 2)
                         else TrackletPerceptualTeamClassifier()
                     )
-                    for _fidx, _fimg in team_sample_frames.items():
-                        if _fimg is not None and _fidx < len(tracks["players"]):
-                            for _pid, _pinfo in tracks["players"][_fidx].items():
-                                _bb = _pinfo.get("bbox")
-                                if _bb and len(_bb) == 4:
-                                    _clf.add_observation(_fidx, _pid, _bb, _fimg)
+                    # Live collection already used the detector frames and balanced
+                    # the samples over time. Only bootstrap missing profiles here.
+                    _clf.bootstrap_missing_profiles(team_sample_frames, tracks["players"])
+                    if _prepared_pan:
+                        kept_ids = {pid for group in tracks["players"] for pid in group}
+                        _clf.tracklets = {pid: prof for pid, prof in _clf.tracklets.items() if pid in kept_ids}
                     if len(_clf.tracklets) >= 2:
                         _fit_info = _clf.fit()
                         if _fit_info.get("success"):
@@ -1582,10 +1586,7 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
             print(f"[WARN] Single-View Perspective Metrology fallback skipped: {_met_exc}")
 
         # ── 8. 球权检测（串行，写入 tracks；需要 B 的 player_final_team）──
-        team_control  = []
-        poss_detector = SmartBallPossessionDetector(fps=fps, video_w=_vid_w, video_h=_vid_h)
-        ball_history  = []
-
+        team_control = [0] * len(tracks["players"])
         if team_color_initialized:
             sm.update_status(session_id, "analyzing", progress=88,
                              stage="possession_detection")
@@ -1599,35 +1600,19 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                         pred_res = team_classifier.predict(pid)
                         tid = pred_res.get("team_id")
                     if tid is None:
-                        tid = 1
+                        tid = 0
                     player_final_team[pid] = tid
                     info["team"]       = tid
                     info["team_color"] = team_assigner.team_colors.get(tid, np.array([0,0,0]))
 
-                ball_info = tracks["ball"][i].get(1, {})
-                ball_bbox = ball_info.get("bbox", [])
-                if len(ball_bbox) == 4:
-                    bp = ((ball_bbox[0]+ball_bbox[2])/2, (ball_bbox[1]+ball_bbox[3])/2)
-                    ball_history.append(bp)
-                else:
-                    ball_history.append(None)
-                if len(ball_history) > 10:
-                    ball_history.pop(0)
-
-                ball_transformed_pos = ball_info.get("position_transformed")
-                pid_has_ball = poss_detector.detect_possession(
-                    i, p_tracks, ball_bbox, ball_history,
-                    ball_transformed_pos=ball_transformed_pos)
-                conf = poss_detector.get_confidence()
-                if (pid_has_ball != -1 and pid_has_ball in p_tracks
-                        and conf > 0.3
-                        and poss_detector.ball_state == "controlled"):
-                    p_tracks[pid_has_ball]["has_ball"]              = True
-                    p_tracks[pid_has_ball]["possession_confidence"] = conf
-                    team_control.append(p_tracks[pid_has_ball].get("team", 0))
-                else:
-                    team_control.append(0)
-
+            ranges = [(seg["start_frame"], seg["end_frame"]) for seg in (segments or [])
+                      if seg["type"] in _MATCH_SEGMENT_TYPES] or [(0, total)]
+            tracks["assistant_official_review"] = screen_assistant_officials(
+                tracks["players"], fps, YOLO_DETECTION_STRIDE
+            )
+            team_control = estimate_team_control(
+                tracks, fps, YOLO_DETECTION_STRIDE, ranges, carry_last_touch=True,
+            )
             _bench("possession_detection", _t)
 
         # ── 8b. 传球事件与传球网络挖掘 (Pass Event Spotting & Passing Networks) ──
@@ -1659,7 +1644,8 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                 player_traj[i] = f_players
 
             detected_passes = pass_detector.detect_passes(
-                ball_traj, player_traj, player_final_team
+                ball_traj, player_traj, player_final_team,
+                excluded_controllers=excluded_controllers(tracks),
             )
             pass_events_list = [p.to_dict() for p in detected_passes]
             pass_networks_data = {
@@ -1832,6 +1818,7 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
             "tracked_bboxes":      tracked_bboxes,
             "target_positions":     target_positions,
             "team_control":        team_control,
+            "control_method":      "team_continuity",
             "possession_switches": player_summary.get("possession_switches", 0),
             "total_passes":        len(pass_events_list),
             "pass_events":         pass_events_list,
@@ -1873,10 +1860,22 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
             _periods_for_export = (
                 [tuple(p) for p in _user_periods] if _user_periods else None
             )
+            map_tracks, map_target = tracks, target_positions
+            if (_metrology_info.get("applied") and _shared_cam_steps
+                    and (not target_positions or _use_metrology_target)
+                    and os.getenv("FOOTNOVA_PANORAMA_MINIMAP") != "1"
+                    and os.getenv("FOOTNOVA_STABILIZE_MINIMAP", "1") == "1"):
+                try:
+                    from .single_view_metrology import stabilized_map_export
+                    map_tracks, map_target = stabilized_map_export(
+                        tracks, tracked_bboxes, target_positions, fps, _vid_w, _vid_h, _shared_cam_steps
+                    )
+                except Exception as exc:
+                    print(f"[WARN] Using original map projection: {exc}")
             minimap_url, heatmap_url = _export_position_jsons(
-                session_id, tracks, tracked_bboxes, team_control,
+                session_id, map_tracks, tracked_bboxes, team_control,
                 team_assigner.team_colors, fps, total, output_dir,
-                match_periods=_periods_for_export, target_positions=target_positions,
+                match_periods=_periods_for_export, target_positions=map_target,
                 approximate_from_tracks=os.getenv("FOOTNOVA_APPROX_MINIMAP", "1") == "1",
                 panorama_video_path=video_path if os.getenv("FOOTNOVA_PANORAMA_MINIMAP") == "1" else None,
                 prepared_panorama=session.get("_prepared_panorama"),
@@ -2089,13 +2088,8 @@ def _summary_for_range(tracks: dict, tracked_bboxes: dict, team_control: list,
     neu = int(np.sum(arr == 0)) if arr.size else 0
     total_ctrl = t1 + t2 + neu or 1
 
-    possession_switches = 0
-    prev_team = 0
-    for t in sub_ctrl:
-        if t != 0 and t != prev_team and prev_team != 0:
-            possession_switches += 1
-        if t != 0:
-            prev_team = t
+    from .observed_control import switches
+    possession_switches = switches(sub_ctrl)
 
     k_summary = accum.get_summary()
     has_valid_kinematics = any(not point.is_gap for point in accum.history[1:])
@@ -2117,6 +2111,8 @@ def _summary_for_range(tracks: dict, tracked_bboxes: dict, team_control: list,
         "team1_possession_pct": round(t1 / total_ctrl * 100,     1),
         "team2_possession_pct": round(t2 / total_ctrl * 100,     1),
         "neutral_possession_pct": round(neu / total_ctrl * 100,  1),
+        "control_coverage_pct": round((t1 + t2) / total_ctrl * 100, 1),
+        "control_method": "team_continuity" if "team_control_source" in tracks else "visible_control",
         "possession_switches":  possession_switches,
     }
     if has_valid_kinematics:
@@ -2162,7 +2158,9 @@ def _compute_player_summary(tracks: dict, tracked_bboxes: dict,
         match_ranges = [(0, total_frames)]
 
     speeds, distances, has_ball_count, rejected_count = [], [], 0, 0
+    from .observed_control import switches
     all_sub_ctrl = []
+    possession_switches = 0
     for rng_start, rng_end in match_ranges:
         rng_end = min(rng_end, total_frames)
         for i in range(rng_start, rng_end):
@@ -2192,6 +2190,7 @@ def _compute_player_summary(tracks: dict, tracked_bboxes: dict,
                         track_id=matched.get("track_id"),
                     )
         sub = team_control[rng_start:min(rng_end, len(team_control))]
+        possession_switches += switches(sub)
         all_sub_ctrl.extend(sub)
 
     arr = np.array(all_sub_ctrl) if all_sub_ctrl else np.array([])
@@ -2199,14 +2198,6 @@ def _compute_player_summary(tracks: dict, tracked_bboxes: dict,
     t2  = int(np.sum(arr == 2)) if arr.size else 0
     neu = int(np.sum(arr == 0)) if arr.size else 0
     total_ctrl = t1 + t2 + neu or 1
-
-    possession_switches = 0
-    prev_team = 0
-    for t in all_sub_ctrl:
-        if t != 0 and t != prev_team and prev_team != 0:
-            possession_switches += 1
-        if t != 0:
-            prev_team = t
 
     k_summary = accum.get_summary()
     has_valid_kinematics = any(not point.is_gap for point in accum.history[1:])
@@ -2228,6 +2219,8 @@ def _compute_player_summary(tracks: dict, tracked_bboxes: dict,
         "team1_possession_pct": round(t1 / total_ctrl * 100,     1),
         "team2_possession_pct": round(t2 / total_ctrl * 100,     1),
         "neutral_possession_pct": round(neu / total_ctrl * 100,  1),
+        "control_coverage_pct": round((t1 + t2) / total_ctrl * 100, 1),
+        "control_method": "team_continuity" if "team_control_source" in tracks else "visible_control",
         "possession_switches":  possession_switches,
     }
     if has_valid_kinematics:
@@ -2332,7 +2325,7 @@ def _export_position_jsons(session_id: str, tracks: dict, tracked_bboxes: dict,
             raw_pos = mm_pos if mm_pos is not None else tr_pos
             if raw_pos is None:
                 continue
-            norm_res = pitch_normalizer.normalize(raw_pos, allow_run_off=True)
+            norm_res = pitch_normalizer.normalize(raw_pos, allow_run_off=True, source_unit_hint="centimeters" if mm_pos is not None else None)
             if norm_res is None or not norm_res.is_valid:
                 continue
 
@@ -2359,7 +2352,7 @@ def _export_position_jsons(session_id: str, tracks: dict, tracked_bboxes: dict,
                 tr = matched.get("position_transformed")
                 raw_pos = mm if mm is not None else tr
                 if raw_pos is not None:
-                    norm_res = pitch_normalizer.normalize(raw_pos, allow_run_off=True)
+                    norm_res = pitch_normalizer.normalize(raw_pos, allow_run_off=True, source_unit_hint="centimeters" if mm is not None else None)
                     if norm_res is not None and norm_res.is_valid:
                         tx = (norm_res.x_m + 7.5) * 100.0
                         ty = (norm_res.y_m + 1.0) * 100.0
@@ -2406,13 +2399,13 @@ def _export_position_jsons(session_id: str, tracks: dict, tracked_bboxes: dict,
             # Ball — same key-lookup order as players, same unit normalisation
             bx_data = None
             for _, b in (tracks["ball"][i] if i < len(tracks["ball"]) else {}).items():
-                if not b:
+                if not b or b.get("panorama_outside"):
                     continue
                 b_mm = b.get("position_minimap")
                 b_tr = b.get("position_transformed")
                 raw_b = b_mm if b_mm is not None else b_tr
                 if raw_b is not None:
-                    b_norm = pitch_normalizer.normalize(raw_b, allow_run_off=True)
+                    b_norm = pitch_normalizer.normalize(raw_b, allow_run_off=True, source_unit_hint="centimeters" if b_mm is not None else None)
                     if b_norm is not None and b_norm.is_valid:
                         bx = (b_norm.x_m + 7.5) * 100.0
                         by = (b_norm.y_m + 1.0) * 100.0
@@ -2453,6 +2446,10 @@ def _export_position_jsons(session_id: str, tracks: dict, tracked_bboxes: dict,
         # not with the original frame range.
         "team_control":  team_control_sampled,
     }
+
+    if tracks.get("map_projection"):
+        minimap_payload["projection"] = tracks["map_projection"]
+        minimap_payload["calibration_tier"] = "REDUCED_ACCURACY"
 
     heatmap_payload = {
         "pitch":     {"length": pitch_length, "width": pitch_width, "unit": "cm"},
@@ -2656,7 +2653,8 @@ def _draw_heatmap_matplotlib(points: list, output_path: Path):
     ax.set_xlabel("Length (m)", color="white"); ax.set_ylabel("Width (m)", color="white")
     ax.tick_params(colors="white")
     plt.tight_layout()
-    plt.savefig(str(output_path), dpi=150, bbox_inches="tight")
+    from server.pipeline.localized_media import save_chart
+    save_chart(fig, str(output_path), dpi=150, bbox_inches="tight")
     plt.close()
 
 
@@ -2742,7 +2740,8 @@ def _draw_speed_chart(times: list, speeds: list, distances: list, output_path: P
     ax2.legend(facecolor=PANEL, labelcolor="white", fontsize=9)
     _style_ax(ax2)
 
-    plt.savefig(str(output_path), dpi=150, bbox_inches="tight", facecolor=BG)
+    from server.pipeline.localized_media import save_chart
+    save_chart(fig, str(output_path), dpi=150, bbox_inches="tight", facecolor=BG)
     plt.close()
 
 
@@ -2761,6 +2760,12 @@ def run_possession_stats(session_id: str, session: dict, task_id: str, sm: Sessi
         sm.update_task(session_id, task_id, status="running", progress=20)
         data = _load_cache(session)
         team_control = np.array(data["team_control"])
+        periods = [(s["start_frame"], s["end_frame"]) for s in data.get("segments") or []
+                   if s["type"] in _MATCH_SEGMENT_TYPES]
+        if periods:
+            team_control = np.concatenate([team_control[a:b] for a,b in periods])
+        if not team_control.size:
+            raise ValueError("No match frames available for possession statistics")
         hex_colors   = data["team_colors_hex"]
 
         t1  = int(np.sum(team_control == 1))
@@ -2770,6 +2775,8 @@ def run_possession_stats(session_id: str, session: dict, task_id: str, sm: Sessi
         total = t1 + t2 + neu or 1
 
         result_data = {
+            "control_method": data.get("control_method", "legacy"),
+            "control_coverage_pct": round((t1+t2) / total * 100, 1),
             "team1_pct":     round(t1  / total * 100, 1),
             "team2_pct":     round(t2  / total * 100, 1),
             "neutral_pct":   round(neu / total * 100, 1),
@@ -2793,19 +2800,27 @@ def _draw_possession_chart(data: dict, t1: int, t2: int, neu: int, output_path: 
     BG = "#1a1a2e"
     fig, (ax_pie, ax_bar) = plt.subplots(1, 2, figsize=(13, 6), facecolor=BG)
 
-    # 饼图
+    known = t1 + t2
+    total = known + neu
+    coverage = known / total if total else 0
     ax_pie.set_facecolor(BG)
-    sizes  = [t1, t2] + ([neu] if neu else [])
-    colors = [data["team1_color"], data["team2_color"]] + (["#555555"] if neu else [])
-    labels = [f"Team 1\n{data['team1_pct']}%",
-              f"Team 2\n{data['team2_pct']}%"] + ([f"Neutral\n{data['neutral_pct']}%"] if neu else [])
-
-    wedges, texts = ax_pie.pie(
-        sizes, labels=labels, colors=colors, startangle=90,
-        wedgeprops=dict(edgecolor="white", linewidth=2),
-        textprops=dict(color="white", fontsize=12)
-    )
-    ax_pie.set_title("Ball Possession", color="white", fontsize=14, fontweight="bold", pad=15)
+    ax_pie.set_axis_off()
+    ax_pie.set_title("Team assignment coverage", color="white", fontsize=14, fontweight="bold", pad=15)
+    if coverage >= .60 and known > 0:
+        # Only compare the two teams over attributable time. Keep the full
+        # denominator in metadata and show its coverage alongside the split.
+        share = round(100 * t1 / known, 1)
+        wedges, _ = ax_pie.pie([t1, t2], colors=[data["team1_color"], data["team2_color"]],
+                               startangle=90, wedgeprops=dict(width=.25, edgecolor=BG))
+        ax_pie.legend(wedges, [f"Team 1 {share:.1f}%", f"Team 2 {100-share:.1f}%"],
+                      loc="lower center", bbox_to_anchor=(.5,-.1), ncol=2,
+                      frameon=False, labelcolor="white", fontsize=11)
+        caption = "Share of assigned time"
+    else:
+        caption = "Insufficient coverage for a team split"
+    ax_pie.text(.5, .55, f"{100*coverage:.1f}%", transform=ax_pie.transAxes,
+                ha="center", va="center", fontsize=38, color="#7dd3fc", fontweight="bold")
+    ax_pie.text(.5, .39, caption, transform=ax_pie.transAxes, ha="center", fontsize=12, color="white")
 
     # 横条形图（时间）
     ax_bar.set_facecolor(BG)
@@ -2813,16 +2828,18 @@ def _draw_possession_chart(data: dict, t1: int, t2: int, neu: int, output_path: 
     seconds = [data["team1_seconds"], data["team2_seconds"]]
     bars = ax_bar.barh(teams, seconds, color=[data["team1_color"], data["team2_color"]],
                        edgecolor="white", linewidth=0.8, height=0.45)
-    for bar, sec, pct in zip(bars, seconds, [data["team1_pct"], data["team2_pct"]]):
-        ax_bar.text(bar.get_width() + 0.5, bar.get_y() + bar.get_height()/2,
-                    f"{sec}s  ({pct}%)", va="center", color="white", fontsize=11)
+    ax_bar.set_xlim(0, max(1, max(seconds) * 1.35))
+    for bar, sec in zip(bars, seconds):
+        ax_bar.text(bar.get_width() + ax_bar.get_xlim()[1] * .025, bar.get_y() + bar.get_height()/2,
+                    f"{sec}s", va="center", color="white", fontsize=11)
     ax_bar.set_xlabel("Possession time (s)", color="white", fontsize=11)
     ax_bar.set_title("Possession by Time", color="white", fontsize=14, fontweight="bold", pad=15)
     ax_bar.tick_params(colors="white"); ax_bar.grid(axis="x", alpha=0.2, color="white")
     for sp in ax_bar.spines.values(): sp.set_color("#444")
 
     plt.tight_layout(pad=2.5)
-    plt.savefig(str(output_path), dpi=150, bbox_inches="tight", facecolor=BG)
+    from server.pipeline.localized_media import save_chart
+    save_chart(fig, str(output_path), dpi=150, bbox_inches="tight", facecolor=BG)
     plt.close()
 
 
@@ -2853,13 +2870,21 @@ def run_minimap_replay(session_id: str, session: dict, task_id: str, sm: Session
             fps=fps,
         )
 
-        def _progress(done, total):
-            pct = 10 + int(80 * (done / max(total, 1)))
-            sm.update_task(session_id, task_id, progress=pct)
+        from .localized_media import chinese_font
+        zh_path = output_path.with_suffix(".zh.mp4")
+        zh_path.unlink(missing_ok=True)
+        variants = [("en", output_path)]
+        if chinese_font():
+            variants.append(("zh", zh_path))
+        for index, (language, destination) in enumerate(variants):
+            generator.language = language
 
-        success = generator.render_video_streaming(output_path, progress_cb=_progress)
-        if not success or not output_path.exists():
-            raise RuntimeError(f"Failed to generate minimap replay video for session {session_id}")
+            def _progress(done, total, offset=index):
+                pct = 10 + int(80 * (offset + done / max(total, 1)) / len(variants))
+                sm.update_task(session_id, task_id, progress=pct)
+
+            if not generator.render_video_streaming(destination, progress_cb=_progress) or not destination.is_file():
+                raise RuntimeError(f"Failed to generate {language} minimap replay")
 
         result_data = {
             "total_frames": generator.total_frames,
@@ -2993,7 +3018,8 @@ def _draw_sprint_chart(segments: list, stats: dict, output_path: Path):
     ax.set_title(f"Sprint Analysis\n{info}", color="white", fontsize=13, fontweight="bold")
     ax.tick_params(colors="white")
     plt.tight_layout()
-    plt.savefig(str(output_path), dpi=150, bbox_inches="tight")
+    from server.pipeline.localized_media import save_chart
+    save_chart(fig, str(output_path), dpi=150, bbox_inches="tight")
     plt.close()
 
 
@@ -3020,7 +3046,9 @@ def run_defensive_line(session_id: str, session: dict, task_id: str, sm: Session
             info = _find_matched_player(tracks["players"][i], (sx, sy, sw, sh))
             if info and info.get("team"):
                 tracked_teams.append(info["team"])
-        tracked_team = int(np.median(tracked_teams)) if tracked_teams else 1
+        if tracked_teams.count(1) == tracked_teams.count(2):
+            raise ValueError("Cannot determine the tracked player's team")
+        tracked_team = 1 if tracked_teams.count(1) > tracked_teams.count(2) else 2
         opponent_team = 2 if tracked_team == 1 else 1
 
         from server.pipeline.defensive_line_analyzer import DefensiveLineAnalyzer
@@ -3133,7 +3161,8 @@ def _draw_defensive_line_chart(frame_data: list, penetrations: list,
     ax.legend(facecolor=BG, labelcolor="white", fontsize=9)
     ax.tick_params(colors="white")
     plt.tight_layout()
-    plt.savefig(str(output_path), dpi=150, bbox_inches="tight")
+    from server.pipeline.localized_media import save_chart
+    save_chart(fig, str(output_path), dpi=150, bbox_inches="tight")
     plt.close()
 
 
@@ -3207,7 +3236,8 @@ def run_spatial_zone_radar(session_id: str, session: dict, task_id: str, sm: Ses
                         xytext=(0, 3), textcoords="offset points", ha="center", va="bottom",
                         color="white", fontweight="bold")
         plt.tight_layout()
-        plt.savefig(str(output_path), dpi=150, bbox_inches="tight")
+        from server.pipeline.localized_media import save_chart
+        save_chart(fig, str(output_path), dpi=150, bbox_inches="tight")
         plt.close()
 
         _finish_task(sm, session_id, task_id, output_path, result=result_data)
@@ -3227,6 +3257,8 @@ def run_pitch_control_voronoi(session_id: str, session: dict, task_id: str, sm: 
 
         from .pitch_control import PlayerState, evaluate_pitch_control_grid
 
+        from .canonical_pitch_coordinate_normalizer import CanonicalPitchCoordinateNormalizer
+        normalizer = CanonicalPitchCoordinateNormalizer()
         players_list = tracks.get("players", [])
         total_frames = len(players_list)
         rep_frame = total_frames // 2 if total_frames > 0 else 0
@@ -3236,9 +3268,11 @@ def run_pitch_control_voronoi(session_id: str, session: dict, task_id: str, sm: 
         for pid, pinfo in players_data.items():
             if not pinfo:
                 continue
-            pos = pinfo.get("position_minimap") or pinfo.get("position_transformed")
+            pos = normalizer.extract_from_player_info(pinfo)
             if pos and len(pos) == 2 and not any(np.isnan(v) for v in pos):
-                team = pinfo.get("team", 1)
+                team = pinfo.get("team", 0)
+                if team not in (1, 2):
+                    continue
                 team_id = 0 if team == 1 else 1
                 player_states.append(PlayerState(
                     id=int(pid) if str(pid).isdigit() else 0,
@@ -3249,6 +3283,8 @@ def run_pitch_control_voronoi(session_id: str, session: dict, task_id: str, sm: 
 
         sm.update_task(session_id, task_id, progress=50)
 
+        if {p.team_id for p in player_states} != {0, 1}:
+            raise ValueError("Pitch control requires both teams")
         grid_res = evaluate_pitch_control_grid(player_states, grid_x=21, grid_y=14)
         output_path = sm.session_output_dir(session_id) / "voronoi_pitch_control.png"
 
@@ -3276,7 +3312,8 @@ def run_pitch_control_voronoi(session_id: str, session: dict, task_id: str, sm: 
         ax.set_title(title, color="white", fontsize=12, fontweight="bold")
         ax.tick_params(colors="white")
         plt.tight_layout()
-        plt.savefig(str(output_path), dpi=150, bbox_inches="tight")
+        from server.pipeline.localized_media import save_chart
+        save_chart(fig, str(output_path), dpi=150, bbox_inches="tight")
         plt.close()
 
         result_data = {
@@ -3302,6 +3339,8 @@ def run_pass_network(session_id: str, session: dict, task_id: str, sm: SessionMa
 
         from .pass_event_detector import PassEventDetector
 
+        from .canonical_pitch_coordinate_normalizer import CanonicalPitchCoordinateNormalizer
+        normalizer = CanonicalPitchCoordinateNormalizer()
         players_list = tracks.get("players", [])
         ball_list = tracks.get("ball", [])
         teams = {}
@@ -3315,11 +3354,11 @@ def run_pass_network(session_id: str, session: dict, task_id: str, sm: SessionMa
             for pid, pinfo in p_frame.items():
                 if not pinfo:
                     continue
-                pos = pinfo.get("position_minimap") or pinfo.get("position_transformed")
+                pos = normalizer.extract_from_player_info(pinfo)
                 if pos and len(pos) == 2 and not any(np.isnan(v) for v in pos):
                     pid_int = int(pid) if str(pid).isdigit() else hash(pid) % 1000
                     frame_players[pid_int] = (float(pos[0]), float(pos[1]))
-                    if "team" in pinfo:
+                    if pinfo.get("team") in (1, 2):
                         teams[pid_int] = int(pinfo["team"])
             if frame_players:
                 player_traj[fi] = frame_players
@@ -3328,20 +3367,17 @@ def run_pass_network(session_id: str, session: dict, task_id: str, sm: SessionMa
             if not b_frame:
                 continue
             for bid, binfo in b_frame.items():
-                pos = binfo.get("position_minimap") or binfo.get("position_transformed")
+                pos = normalizer.extract_from_player_info(binfo)
                 if pos and len(pos) == 2 and not any(np.isnan(v) for v in pos):
                     ball_traj[fi] = (float(pos[0]), float(pos[1]))
                     break
-                elif "bbox" in binfo:
-                    bx1, by1, bx2, by2 = binfo["bbox"]
-                    ball_traj[fi] = (float((bx1 + bx2) / 2.0 / 10.0), float((by1 + by2) / 2.0 / 10.0))
-                    break
 
         detector = PassEventDetector()
-        passes = detector.detect_passes(ball_traj, player_traj, teams)
-        tracked_team = 1
-        if teams:
-            tracked_team = max(set(teams.values()), key=list(teams.values()).count)
+        passes = detector.detect_passes(ball_traj, player_traj, teams, excluded_controllers=excluded_controllers(tracks))
+        known = [team for team in teams.values() if team in (1, 2)]
+        if not known:
+            raise ValueError("No team assignments for passing network")
+        tracked_team = max((1, 2), key=known.count)
         net = detector.build_pass_network(passes, team_id=tracked_team)
 
         sm.update_task(session_id, task_id, progress=60)
@@ -3385,7 +3421,8 @@ def run_pass_network(session_id: str, session: dict, task_id: str, sm: SessionMa
         ax.set_title(title, color="white", fontsize=12, fontweight="bold")
         ax.tick_params(colors="white")
         plt.tight_layout()
-        plt.savefig(str(output_path), dpi=150, bbox_inches="tight")
+        from server.pipeline.localized_media import save_chart
+        save_chart(fig, str(output_path), dpi=150, bbox_inches="tight")
         plt.close()
 
         result_data = {
@@ -3431,7 +3468,7 @@ def run_shot_xg(session_id: str, session: dict, task_id: str, sm: SessionManager
                 if pos and len(pos) == 2 and not any(np.isnan(v) for v in pos):
                     pid_int = int(pid) if str(pid).isdigit() else hash(pid) % 1000
                     frame_players[pid_int] = (float(pos[0]), float(pos[1]))
-                    if "team" in pinfo:
+                    if pinfo.get("team") in (1, 2):
                         teams[pid_int] = int(pinfo["team"])
             if frame_players:
                 player_traj[fi] = frame_players
@@ -3500,7 +3537,7 @@ def run_pressing_intensity(session_id: str, session: dict, task_id: str, sm: Ses
                 if pos and len(pos) == 2 and not any(np.isnan(v) for v in pos):
                     pid_int = int(pid) if str(pid).isdigit() else hash(pid) % 1000
                     frame_players[pid_int] = (float(pos[0]), float(pos[1]))
-                    if "team" in pinfo:
+                    if pinfo.get("team") in (1, 2):
                         teams[pid_int] = int(pinfo["team"])
             if frame_players:
                 player_traj[fi] = frame_players
@@ -3521,7 +3558,7 @@ def run_pressing_intensity(session_id: str, session: dict, task_id: str, sm: Ses
         fps = float(session.get("video_fps") or 25.0)
 
         pass_detector = PassEventDetector(fps=fps)
-        passes = pass_detector.detect_passes(ball_traj, player_traj, teams)
+        passes = pass_detector.detect_passes(ball_traj, player_traj, teams, excluded_controllers=excluded_controllers(tracks))
         pass_events_raw = [p.to_dict() for p in passes]
 
         engine = PressingIntensityEngine(fps=fps)
@@ -3609,7 +3646,7 @@ def run_turnover_transition(session_id: str, session: dict, task_id: str, sm: Se
                 if pos and len(pos) == 2 and not any(np.isnan(v) for v in pos):
                     pid_int = int(pid) if str(pid).isdigit() else hash(pid) % 1000
                     frame_players[pid_int] = (float(pos[0]), float(pos[1]))
-                    if "team" in pinfo:
+                    if pinfo.get("team") in (1, 2):
                         teams[pid_int] = int(pinfo["team"])
             if frame_players:
                 player_traj[fi] = frame_players
@@ -3683,7 +3720,7 @@ def run_offside_var(session_id: str, session: dict, task_id: str, sm: SessionMan
                 if pos and len(pos) == 2 and not any(np.isnan(v) for v in pos):
                     pid_int = int(pid) if str(pid).isdigit() else hash(pid) % 1000
                     frame_players[pid_int] = (float(pos[0]), float(pos[1]))
-                    if "team" in pinfo:
+                    if pinfo.get("team") in (1, 2):
                         teams[pid_int] = int(pinfo["team"])
             if frame_players:
                 player_traj[fi] = frame_players
@@ -3704,7 +3741,7 @@ def run_offside_var(session_id: str, session: dict, task_id: str, sm: SessionMan
         fps = float(session.get("video_fps") or 25.0)
 
         detector = PassEventDetector(fps=fps)
-        passes = detector.detect_passes(ball_traj, player_traj, teams)
+        passes = detector.detect_passes(ball_traj, player_traj, teams, excluded_controllers=excluded_controllers(tracks))
 
         evaluator = VAROffsideEvaluator()
         var_evaluations = []
@@ -3730,24 +3767,7 @@ def run_offside_var(session_id: str, session: dict, task_id: str, sm: SessionMan
                 max_contentious_score = score
                 most_contentious_result = res
 
-        if most_contentious_result is None:
-            mid_f = len(player_traj) // 2
-            if mid_f in player_traj and mid_f in ball_traj:
-                p_keys = list(player_traj[mid_f].keys())
-                passer_id = p_keys[0] if p_keys else 1
-                passer_team = teams.get(passer_id, 1)
-                receiver_id = p_keys[1] if len(p_keys) > 1 else None
-                most_contentious_result = evaluator.evaluate_pass_release(
-                    frame_idx=mid_f,
-                    passer_id=passer_id,
-                    passer_team=passer_team,
-                    ball_xy=ball_traj[mid_f],
-                    player_positions=player_traj[mid_f],
-                    player_teams=teams,
-                    receiver_id=receiver_id,
-                )
-                var_evaluations.append(most_contentious_result.to_dict())
-
+        # A mid-match frame with arbitrary player IDs is not a pass release.
         total_checks = len(var_evaluations)
         offside_incidents = sum(1 for v in var_evaluations if v.get("is_offside"))
         onside_incidents = total_checks - offside_incidents
@@ -3769,7 +3789,8 @@ def run_offside_var(session_id: str, session: dict, task_id: str, sm: SessionMan
             if plt:
                 fig, ax = plt.subplots(figsize=(8, 5))
                 ax.text(0.5, 0.5, "No pass release frames available for VAR evaluation", ha="center", va="center")
-                plt.savefig(str(output_path))
+                from server.pipeline.localized_media import save_chart
+                save_chart(fig, str(output_path))
                 plt.close(fig)
 
         summary_path = sm.session_output_dir(session_id) / "var_offside_summary.json"
@@ -3809,7 +3830,7 @@ def run_team_compactness(session_id: str, session: dict, task_id: str, sm: Sessi
                 if pos and len(pos) == 2 and not any(np.isnan(v) for v in pos):
                     pid_int = int(pid) if str(pid).isdigit() else hash(pid) % 1000
                     frame_players[pid_int] = (float(pos[0]), float(pos[1]))
-                    if "team" in pinfo:
+                    if pinfo.get("team") in (1, 2):
                         teams[pid_int] = int(pinfo["team"])
             if frame_players:
                 player_traj[fi] = frame_players
@@ -4060,7 +4081,7 @@ def _compute_pitch_zones_for_ai(tracks: dict, tracked_bboxes: dict) -> dict:
             tracked_teams.append(int(me["team"]))
         my_team = me.get("team")
         for pid, info in tracks["players"][i].items():
-            if not info or info.get("team") == my_team:
+            if my_team not in (1, 2) or not info or info.get("team") != 3 - my_team:
                 continue
             pp = info.get("position_minimap") or info.get("position_transformed")
             if pp and len(pp) == 2 and not any(np.isnan(v) for v in pp):
@@ -4202,7 +4223,7 @@ def _compute_passing_stats_for_ai(data: dict, tracks: dict,
                         player_team_map[pid] = int(p_info["team"])
                 player_traj[i] = f_players
 
-            detected = detector.detect_passes(ball_traj, player_traj, player_team_map)
+            detected = detector.detect_passes(ball_traj, player_traj, player_team_map, excluded_controllers=excluded_controllers(tracks))
             pass_events = [p.to_dict() for p in detected]
             pass_networks = {
                 "team1": detector.build_pass_network(detected, team_id=1),
@@ -4460,7 +4481,7 @@ def _compute_pressing_intensity_for_ai(data: dict, tracks: dict,
                 player_traj[i] = f_players
 
         pass_detector = PassEventDetector(fps=fps)
-        passes = pass_detector.detect_passes(ball_traj, player_traj, player_team_map)
+        passes = pass_detector.detect_passes(ball_traj, player_traj, player_team_map, excluded_controllers=excluded_controllers(tracks))
         pass_events = [p.to_dict() for p in passes]
 
         analysis = engine.analyze_match_pressing(
@@ -4836,9 +4857,6 @@ def _render_gemini_video(video_path: str, bboxes_dict: dict,
                                     x2, y2 = int(bx + bw_), int(by + bh_)
                                     try:
                                         cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 4)
-                                        cv2.putText(frame, "TRACKED",
-                                                    (x1, max(y1 - 10, 20)),
-                                                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
                                         bbox_drawn = True
                                     except cv2.error as _cve:
                                         # 之前 try/except 在外层吞掉了，整段视频静默无框，
@@ -5084,6 +5102,8 @@ def run_ai_summary(session_id: str, session: dict, task_id: str, sm: SessionMana
                 "fps":            round(fps, 1),
             },
             "possession": {
+                "method": data.get("control_method", "legacy"),
+                "coverage_pct": round((t1 + t2) / total_ctrl * 100, 1),
                 "team1_pct":      round(t1  / total_ctrl * 100, 1),
                 "team2_pct":      round(t2  / total_ctrl * 100, 1),
                 "neutral_pct":    round(neu / total_ctrl * 100, 1),
@@ -5287,7 +5307,7 @@ def run_ai_summary(session_id: str, session: dict, task_id: str, sm: SessionMana
                 _fps_hint = ("约 1 fps 抽帧" if ai_backend == "qwen" else "全帧率原始视频")
                 _video_desc = (
                     f"视频为带标注的比赛画面（{_fps_hint}）。"
-                    "视频里**绿色高亮框（TRACKED 字样）**仅用于在画面中**给你识别**应该聚焦哪名球员；"
+                    "视频里**绿色高亮框**仅用于在画面中**给你识别**应该聚焦哪名球员；"
                     "这是分析工具的内部标记，**普通观众看不到也不需要知道**。\n"
                     "**写报告时绝对不要提到「绿色框」「TRACKED」「高亮」「标注」「框」等实现细节**——"
                     "用自然语言描述这名球员，例如「黄色球衣 2 号球员」「防守型后腰」「右路边后卫」等。\n"
@@ -5496,6 +5516,7 @@ def run_ai_summary(session_id: str, session: dict, task_id: str, sm: SessionMana
                         except Exception as _e: print(f"[AI_SUMMARY] Gemini cleanup: {_e}")
 
             # ── Map：每段独立分析 ────────────────────────────────────────────
+            from server.pipeline.localized_media import REPORT_FORMAT, split_reports
             partial_reports: list[str] = []
             for ci, (chunk_path, c_start, c_end) in enumerate(chunks):
                 _pct = 30 + int(55 * ci / max(n_chunks, 1))
@@ -5532,6 +5553,8 @@ def run_ai_summary(session_id: str, session: dict, task_id: str, sm: SessionMana
                         "要求：纯粹观察，不做整体总结、不写改进建议。Markdown 简短列表，"
                         f"不超过 600 字。\n\n## 统计数据（整场参考）\n```json\n{stats_json}\n```"
                     )
+                if n_chunks == 1:
+                    _chunk_prompt += REPORT_FORMAT
                 _part = _call_llm_on_chunk(chunk_path, _chunk_prompt, ci)
                 if _part:
                     partial_reports.append(
@@ -5566,7 +5589,7 @@ def run_ai_summary(session_id: str, session: dict, task_id: str, sm: SessionMana
                     "不要把可疑速度、缺失速度或 0 次冲刺包装成正面能力判断。\n\n"
                     f"## 整场统计数据\n```json\n{stats_json}\n```\n\n"
                     "## 各片段笔记\n\n" + "\n\n---\n\n".join(partial_reports)
-                    + "\n\n请生成最终报告："
+                    + "\n\n请生成最终报告：" + REPORT_FORMAT
                 )
                 if ai_backend == "qwen":
                     _resp = _qwen_client.chat.completions.create(
@@ -5597,11 +5620,15 @@ def run_ai_summary(session_id: str, session: dict, task_id: str, sm: SessionMana
 
         # ── 7. 落盘 + 完成任务 ──
         sm.update_task(session_id, task_id, progress=95, stage="saving_report")
+        reports = split_reports(report_md)
+        report_md = reports["zh"]
+        (output_dir / f"ai_summary_{analysis_mode}.en.md").write_text(reports["en"], encoding="utf-8")
         report_path = output_dir / f"ai_summary_{analysis_mode}.md"
         with open(report_path, "w", encoding="utf-8") as f:
             f.write(report_md)
 
         result_data = {
+            "reports": reports,
             "report_markdown": report_md,
             "video_source":    video_source,
             "backend":         ai_backend,
@@ -5674,7 +5701,9 @@ def _find_matched_player(player_frame: dict, samurai_bbox: tuple):
     if len(samurai_bbox) == 4:
         sx, sy, sw, sh = samurai_bbox
         target_center = (sx + sw / 2.0, sy + sh / 2.0)
-        max_dist = max(150.0, max(sw, sh) * 0.8)
+        if sw <= 0 or sh <= 0:
+            return None
+        max_dist = max(sw, sh) * 0.5
     elif len(samurai_bbox) == 2:
         target_center = (float(samurai_bbox[0]), float(samurai_bbox[1]))
         max_dist = 150.0
@@ -5686,6 +5715,13 @@ def _find_matched_player(player_frame: dict, samurai_bbox: tuple):
         if not info or "bbox" not in info:
             continue
         bbox = info["bbox"]
+        if len(samurai_bbox) == 4:
+            # Never attach another nearby player's touches after a missed detection.
+            overlap = max(0, min(sx+sw, bbox[2])-max(sx, bbox[0])) * max(
+                0, min(sy+sh, bbox[3])-max(sy, bbox[1]))
+            union = sw*sh + (bbox[2]-bbox[0])*(bbox[3]-bbox[1])-overlap
+            if union <= 0 or overlap / union < .25:
+                continue
         cx = (bbox[0] + bbox[2]) / 2.0
         cy = (bbox[1] + bbox[3]) / 2.0
         d = ((cx - target_center[0]) ** 2 + (cy - target_center[1]) ** 2) ** 0.5
@@ -5716,6 +5752,17 @@ def _finish_task(sm: SessionManager, session_id: str, task_id: str,
     
     # Fallback to local URL if R2 fails or is not configured
     final_url = r2_url if r2_url else rel_path
+    if file_path.suffix in (".png", ".md") or file_path.name == "minimap_replay.mp4":
+        default, other = ("en", "zh") if file_path.suffix != ".md" else ("zh", "en")
+        alternate = file_path.with_suffix(f".{other}{file_path.suffix}")
+        if alternate.is_file():
+            sibling = str(Path(rel_path).with_name(alternate.name))
+            other_url = sibling
+            if r2_url:
+                other_url = upload_to_r2(alternate, f"{session_id}/{sibling}")
+                if not other_url:
+                    raise RuntimeError("Localized artifact upload failed")
+            result = {**(result or {}), "localized_urls": {default: final_url, other: other_url}}
     
     sm.update_task(
         session_id, task_id,

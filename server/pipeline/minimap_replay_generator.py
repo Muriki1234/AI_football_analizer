@@ -53,6 +53,9 @@ class MinimapReplayGenerator:
         else:
             self.team_control = np.asarray(team_control)
 
+        self.language = "en"
+        self._counts = (0, 0)
+        self._counted = 0
         self.team_colors = team_colors_hex or {1: "#3498db", 2: "#e74c3c"}
         self.hex_t1 = self.team_colors.get(1, "#3498db")
         self.hex_t2 = self.team_colors.get(2, "#e74c3c")
@@ -76,7 +79,17 @@ class MinimapReplayGenerator:
         """
         Renders a single tactical minimap frame using OpenCV primitives.
         """
+        # Streaming prefix counts avoid rescanning the entire match for every frame.
+        if frame_idx < self._counted:
+            self._counts = (0, 0)
+            self._counted = 0
+        chunk = self.team_control[self._counted:frame_idx+1]
+        self._counts = tuple(count + int(np.count_nonzero(chunk == team))
+                             for team, count in enumerate(self._counts, 1))
+        self._counted = frame_idx + 1
         return render_minimap_frame(
+            language=self.language,
+            control_counts=self._counts,
             frame_idx=frame_idx,
             tracks=self.tracks,
             tracked_bboxes=self.tracked_bboxes,

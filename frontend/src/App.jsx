@@ -43,7 +43,7 @@ import AuthCallback from './pages/AuthCallback';
 import ResetPassword from './pages/ResetPassword';
 import AccountMenu from './components/AccountMenu';
 import { useAuth } from './auth/AuthContext';
-import { LanguageProvider } from './i18n/LanguageContext';
+import { LanguageProvider, useLanguage } from './i18n/LanguageContext';
 import './index.css';
 
 const pageVariants = {
@@ -51,6 +51,11 @@ const pageVariants = {
     animate: { opacity: 1, y: 0, transition: { duration: 0.35, ease: 'easeOut' } },
     exit: { opacity: 0, y: -12, transition: { duration: 0.2 } },
 };
+
+function Loading() {
+    const { isZh } = useLanguage();
+    return <div className="auth-loading" role="status">{isZh ? '加载中…' : 'Loading…'}</div>;
+}
 
 function AnimatedRoutes() {
     const location = useLocation();
@@ -95,7 +100,7 @@ export default function App() {
         <Router>
             <ProgressProvider>
                 <AccountMenu />
-                <Suspense fallback={<div className="auth-loading" role="status">Loading…</div>}>
+                <Suspense fallback={<Loading />}>
                     <AnimatedRoutes />
                 </Suspense>
             </ProgressProvider>

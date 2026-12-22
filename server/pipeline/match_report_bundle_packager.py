@@ -169,11 +169,21 @@ class MatchReportBundlePackager:
         kpis: Dict[str, Any] = {}
 
         team_ctrl = cache.get("team_control", [])
-        if team_ctrl:
+        periods = [(s["start_frame"], s["end_frame"]) for s in cache.get("segments") or []
+                   if s.get("type") in ("match", "full_match", "first_half", "second_half")]
+        if periods and team_ctrl is not None:
+            team_ctrl = [v for start, end in periods for v in team_ctrl[start:end]]
+        if team_ctrl is not None and len(team_ctrl):
             t1 = sum(1 for c in team_ctrl if c == 1)
             t2 = sum(1 for c in team_ctrl if c == 2)
-            tot = t1 + t2 or 1
-            kpis["possession_pct"] = {"team1": round(t1 / tot * 100.0, 1), "team2": round(t2 / tot * 100.0, 1)}
+            tot = len(team_ctrl)
+            kpis["control_method"] = cache.get("control_method", "legacy")
+            kpis["control_coverage_pct"] = round((t1 + t2) / tot * 100, 1)
+            kpis["possession_pct"] = {
+                "team1": round(t1 / tot * 100, 1),
+                "team2": round(t2 / tot * 100, 1),
+                "unknown": round((tot - t1 - t2) / tot * 100, 1),
+            }
 
         # Check for shot summary
         shot_json_path = output_dir / "shot_xg_summary.json"

@@ -1,13 +1,15 @@
 import React from 'react';
-import { render, fireEvent, screen } from '@testing-library/react';
+import { render, fireEvent, screen, cleanup } from '@testing-library/react';
 import PitchZoneAnalysisPanel from '../PitchZoneAnalysisPanel';
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+
+afterEach(cleanup);
 
 describe('PitchZoneAnalysisPanel Prototype', () => {
     it('renders the 20-zone tactical grid with pro analytics badge', () => {
         const { container } = render(<PitchZoneAnalysisPanel />);
         expect(screen.getByText('20区空间战术雷达 (JDP 4×5)')).toBeInTheDocument();
-        expect(screen.getByText('Pro Analytics')).toBeInTheDocument();
+        expect(screen.getByText('专业分析')).toBeInTheDocument();
         
         // 4 rows x 5 cols = 20 cells in the JDP matrix
         const cells = container.querySelectorAll('.pitch-grid-cell');
@@ -57,7 +59,7 @@ describe('PitchZoneAnalysisPanel Prototype', () => {
 
     it('invokes onSeekTimestamp with parsed seconds when clicking report timestamps', () => {
         const onSeek = vi.fn();
-        const { container } = render(<PitchZoneAnalysisPanel onSeekTimestamp={onSeek} />);
+        const { container } = render(<PitchZoneAnalysisPanel onSeekTimestamp={onSeek} zoneStats={{ reports: { zh: '[04:12] [14:32]' } }} />);
         
         const timeBtns = container.querySelectorAll('.pitch-timestamp-btn');
         expect(timeBtns.length).toBe(2);

@@ -398,7 +398,9 @@ class ShotEventDetector:
             if closest_pid is None:
                 continue
 
-            shooter_team = teams.get(closest_pid, 1)
+            shooter_team = teams.get(closest_pid)
+            if shooter_team not in (1, 2):
+                continue
             target_direction = attacking_directions.get(shooter_team, "right")
             target_goal_x = self.half_len if target_direction == "right" else -self.half_len
 
@@ -471,7 +473,7 @@ class ShotEventDetector:
                 intercepted = False
                 for opid, (opx, opy) in cur_players.items():
                     op_team = teams.get(opid)
-                    if op_team is not None and op_team != shooter_team:
+                    if op_team in (1, 2) and op_team != shooter_team:
                         op_dist = math.hypot(opx - cbx, opy - cby)
                         if op_dist <= 1.2:
                             is_gk = (goalkeeper_ids is not None and goalkeeper_ids.get(op_team) == opid)
@@ -798,5 +800,6 @@ class ShotEventDetector:
         )
 
         plt.tight_layout()
-        plt.savefig(str(output_path), dpi=150, bbox_inches="tight")
+        from server.pipeline.localized_media import save_chart
+        save_chart(fig, str(output_path), dpi=150, bbox_inches="tight")
         plt.close()

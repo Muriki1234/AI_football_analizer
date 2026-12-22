@@ -78,6 +78,7 @@ export function LanguageProvider({ children }) {
 
     const value = {
         lang,
+        language: lang,
         setLang,
         toggleLang,
         t,

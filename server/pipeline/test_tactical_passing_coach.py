@@ -215,7 +215,8 @@ class TestTacticalPassingCoach(unittest.TestCase):
                 for _ in range(5)
             ]
         }
-        tracked_bboxes = {0: [100, 100, 150, 200], 1: [100, 100, 150, 200]}
+        # SAMURAI stores xywh. The player detector above stores xyxy.
+        tracked_bboxes = {0: [100, 100, 50, 100], 1: [100, 100, 50, 100]}
 
         stats = _compute_passing_stats_for_ai(data, tracks, tracked_bboxes, fps=self.fps)
         tp = stats.get("tracked_player")

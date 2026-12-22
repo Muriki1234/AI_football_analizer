@@ -17,7 +17,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \
     TZ=UTC
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get install -y fonts-noto-cjk --no-install-recommends \
         python3.11 python3.11-venv python3-pip \
         ffmpeg \
         libgl1 libglib2.0-0 \

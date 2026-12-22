@@ -13,7 +13,7 @@ import { useLanguage } from '../i18n/LanguageContext';
  * (narrow) drawer. Height is derived from the pitch aspect ratio.
  */
 export default function HeatmapCanvas({ dataUrl }) {
-    const { t } = useLanguage();
+    const { t, lang } = useLanguage();
     const wrapRef = useRef(null);
     const canvasRef = useRef(null);
     const [data, setData] = useState(null);
@@ -104,7 +104,7 @@ export default function HeatmapCanvas({ dataUrl }) {
             ctx.fillStyle = 'rgba(255,255,255,0.6)';
             ctx.font = '13px sans-serif';
             ctx.textAlign = 'center';
-            ctx.fillText('No tracked positions found', width / 2, height / 2);
+            ctx.fillText(lang === 'zh' ? '未找到追踪位置' : 'No tracked positions found', width / 2, height / 2);
             return;
         }
 
@@ -158,7 +158,7 @@ export default function HeatmapCanvas({ dataUrl }) {
         // why the green pitch was disappearing.)
         octx.putImageData(img, 0, 0);
         ctx.drawImage(off, 0, 0, width, height);
-    }, [data, size]);
+    }, [data, size, lang]);
 
     if (err) return <div className="heatmap-error">{t('dashboard.heatmapNotExported')}</div>;
     if (!dataUrl) return <div className="heatmap-error">{t('dashboard.heatmapNotExported')}</div>;

@@ -1,3 +1,4 @@
+import { localizedMessage } from '../i18n/messages';
 import { useState, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useDropzone } from 'react-dropzone';
@@ -106,9 +107,7 @@ export default function Upload() {
             setFile(null);
             setPreview(null);
             toast.error(
-                err?.response?.data?.detail ||
-                    err?.message ||
-                    t('upload.uploadFailed'),
+                localizedMessage(err?.response?.data?.detail || err?.message, lang, t('upload.uploadFailed')),
                 { id: toastId }
             );
         }

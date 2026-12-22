@@ -1,3 +1,4 @@
+import { localizedMessage } from '../i18n/messages';
 import React from 'react';
 import {
     BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell, PieChart, Pie
@@ -51,7 +52,7 @@ const StatRow = ({ icon, label, value, sub }) => (
 const numberOrNull = (value) => {
     if (value === undefined || value === null || value === '') return null;
     const n = Number(value);
-    return isNaN(n) ? null : n;
+    return Number.isFinite(n) ? n : null;
 };
 
 const formatMetric = (value, suffix = '', decimals = 1, unavailable = '-') => {
@@ -95,21 +96,18 @@ const PossessionTooltip = ({ active, payload }) => {
     );
 };
 
-const PossessionBar = ({ team1, team2, neutral, t1Color, t2Color, neutralLabel }) => {
+const PossessionBar = ({ team1, team2, t1Color, t2Color }) => {
     const t1 = Math.max(0, Math.min(100, team1 ?? 0));
     const t2 = Math.max(0, Math.min(100, team2 ?? 0));
-    const neu = Math.max(0, Math.min(100, neutral ?? Math.max(0, 100 - t1 - t2)));
 
     return (
         <div className="poss-bar">
             <div className="poss-bar__labels">
                 <span>{t1.toFixed(1)}%</span>
-                {neu > 0 && <span style={{ color: '#94a3b8', fontSize: '0.74rem' }}>{neutralLabel || 'Neutral'} {neu.toFixed(1)}%</span>}
                 <span style={{ textAlign: 'right' }}>{t2.toFixed(1)}%</span>
             </div>
             <div className="poss-bar__track">
                 <div className="poss-bar__fill poss-bar__fill--t1" style={{ width: `${t1}%`, background: t1Color || undefined }} />
-                {neu > 0 && <div className="poss-bar__fill poss-bar__fill--neutral" style={{ width: `${neu}%` }} />}
                 <div className="poss-bar__fill poss-bar__fill--t2" style={{ width: `${t2}%`, background: t2Color || undefined }} />
             </div>
         </div>
@@ -122,12 +120,23 @@ export default function DataAnalysisPanel({ playerSummary }) {
     if (!playerSummary) {
         return <p className="drawer__empty">{t('dashboard.analytics.waitingStats')}</p>;
     }
-    const overall = playerSummary.overall || playerSummary;
-    const segments = playerSummary.by_segment || [];
+    const raw = playerSummary.overall || playerSummary;
+    const uncalibrated = raw.calibration_status === 'NEEDS_CALIBRATION';
+    const estimates = (raw.by_target_segment || []).filter(seg =>
+        seg.calibration_status === 'ASSISTED_ESTIMATE' && seg.analyzed_duration_s > 0);
+    // Never carry uncalibrated totals into the calibrated portion of the match.
+    const overall = uncalibrated ? {
+        ...raw, total_distance_m: null, avg_speed_kmh: null, max_speed_kmh: null, sprint_count: null,
+        ...(estimates.length ? { distance_unavailable_reason: null, max_speed_unavailable_reason: null,
+            sprints_unavailable_reason: null } : {}),
+    } : raw;
+    const segments = uncalibrated ? estimates : (playerSummary.by_segment || []);
 
-    const t1 = Number(overall.team1_possession_pct ?? 0);
-    const t2 = Number(overall.team2_possession_pct ?? 0);
-    const neutral = Number(overall.neutral_possession_pct ?? Math.max(0, 100 - t1 - t2));
+    const first = Number(overall.team1_possession_pct ?? 0);
+    const second = Number(overall.team2_possession_pct ?? 0);
+    const assigned = first + second;
+    const t1 = assigned > 0 ? Math.round(1000 * first / assigned) / 10 : 0;
+    const t2 = 100 - t1;
     const teamColors = overall.team_colors_hex || {};
     const t1Color = teamColors['1'] || '#3498db';
     const t2Color = teamColors['2'] || '#e74c3c';
@@ -135,17 +144,22 @@ export default function DataAnalysisPanel({ playerSummary }) {
     const possessionData = [
         { name: t('dashboard.analytics.team1'), value: t1, fill: t1Color },
         { name: t('dashboard.analytics.team2'), value: t2, fill: t2Color },
-        ...(neutral > 0 ? [{ name: t('dashboard.analytics.neutral'), value: neutral, fill: '#94a3b8' }] : []),
     ].filter((item) => item.value > 0);
 
-    const cannotMeasure = language === 'zh' ? '无法测量' : 'Unavailable';
+    const cannotMeasure = language === 'zh' ? '无法可靠统计' : 'Unavailable';
     const speedData = [
         { name: language === 'zh' ? '平均速度' : 'Avg', value: numberOrNull(overall.avg_speed_kmh), fill: '#60a5fa' },
         { name: language === 'zh' ? '最高速度' : 'Max', value: numberOrNull(overall.max_speed_kmh), fill: '#f59e0b' },
     ].filter((item) => item.value !== null);
 
     const periodData = segments.map((seg, i) => ({
-        name: (seg.segment_type || `${language === 'zh' ? '片段' : 'Seg'} ${i + 1}`).replace('_', ' '),
+        name: ({
+            first_half: language === 'zh' ? '上半场' : 'First half',
+            second_half: language === 'zh' ? '下半场' : 'Second half',
+            full_match: language === 'zh' ? '全场' : 'Full match',
+            match: language === 'zh' ? '比赛' : 'Match',
+        })[seg.segment_type] || `${language === 'zh' ? '片段' : 'Segment'} ${seg.target_segment ?? i + 1}`,
+        analyzed: seg.calibration_status === 'ASSISTED_ESTIMATE' ? seg.analyzed_duration_s : null,
         distance: numberOrNull(seg.total_distance_m),
         avg: numberOrNull(seg.avg_speed_kmh),
         max: numberOrNull(seg.max_speed_kmh),
@@ -171,11 +185,11 @@ export default function DataAnalysisPanel({ playerSummary }) {
         ? (language === 'zh' ? '已停用' : 'Disabled')
         : (isDistanceTruncated ? (trackingCov !== null && trackingCov < 25 ? (language === 'zh' ? '片段不完整' : 'Partial') : (language === 'zh' ? '数值偏低' : 'Low')) : null);
 
-    // Detect sparse ball possession sample (< 5% of duration, or neutral >= 90% with low sample)
-    const possSec = Number(overall.possession_seconds ?? 0);
-    const isPossessionSparse = Boolean(overall.possession_unavailable_reason) ||
-        (durationSec >= 10 && possSec > 0 && (possSec / durationSec) < 0.05) ||
-        (neutral >= 90.0 && possSec < 15.0 && durationSec >= 10);
+    // A focal player's time on the ball says nothing about team coverage.
+    const reported = numberOrNull(overall.control_coverage_pct);
+    const coverage = Number.isFinite(assigned) && first >= 0 && second >= 0 && assigned <= 100.1
+        ? Math.min(100, Math.max(0, Math.min(reported ?? assigned, assigned))) : 0;
+    const isPossessionSparse = Boolean(overall.possession_unavailable_reason) || !assigned || coverage <= 90;
 
     return (
         <div className="drawer__section-body">
@@ -233,7 +247,8 @@ export default function DataAnalysisPanel({ playerSummary }) {
                 overall.distance_unavailable_reason,
             ].filter(Boolean))].map((reason, idx) => (
                 <p key={idx} className="drawer__note" style={{ color: '#f87171', borderLeft: '3px solid #ef4444', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <HiInformationCircle /> {reason}
+                    <HiInformationCircle /> {localizedMessage(reason, language, language === 'zh'
+                        ? '追踪或标定证据不足，无法可靠测量。' : 'Insufficient tracking or calibration evidence for a reliable measurement.')}
                 </p>
             ))}
             {isDistanceTruncated && !overall.distance_unavailable_reason && (
@@ -265,48 +280,56 @@ export default function DataAnalysisPanel({ playerSummary }) {
                 </div>
             ) : <p className="drawer__note">{cannotMeasure}</p>}
 
-            <h4 className="drawer__subhead">{t('dashboard.analytics.teamPossession')}</h4>
+            <h4 className="drawer__subhead">{overall.control_method === 'visible_control'
+                ? (language === 'zh' ? '可见控球时间占比' : 'Visible control')
+                : t('dashboard.analytics.teamPossession')}</h4>
             {isPossessionSparse && (
                 <p className="drawer__note" style={{ color: '#fbbf24', borderLeft: '3px solid #f59e0b', margin: '4px 0 10px 0', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <HiExclamationTriangle /> {overall.possession_unavailable_reason || (language === 'zh' ? `有效控球样本偏低（记录时长仅 ${possSec.toFixed(1)}s，占比赛 ${durationSec > 0 ? ((possSec / durationSec) * 100).toFixed(1) : '<1'}%），控球比例已降级提示，仅反映局部有效片段。` : `Low possession samples recorded (${possSec.toFixed(1)}s, ${durationSec > 0 ? ((possSec / durationSec) * 100).toFixed(1) : '<1'}% of match duration).`)}
+                    <HiExclamationTriangle /> {localizedMessage(overall.possession_unavailable_reason, language, language === 'zh' ? `可判断队伍的时长占 ${coverage.toFixed(1)}%。覆盖超过 90% 才比较两队控球比例。` : `Team assigned for ${coverage.toFixed(1)}% of play. More than 90% coverage is required to compare teams.`)}
                 </p>
             )}
             {overall.pass_events_unavailable_reason && (
                 <p className="drawer__note" style={{ color: '#fbbf24', borderLeft: '3px solid #f59e0b', margin: '4px 0 10px 0', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <HiInformationCircle /> {overall.pass_events_unavailable_reason}
+                    <HiInformationCircle /> {localizedMessage(overall.pass_events_unavailable_reason, language, language === 'zh' ? '证据不足，无法可靠判断传球。' : 'Insufficient evidence to identify passes reliably.')}
                 </p>
             )}
-            <div className="poss-row">
-                <div className="chart-wrap chart-wrap--donut">
-                    <ResponsiveContainer width="100%" height="100%">
-                        <PieChart>
-                            <Pie
-                                data={possessionData}
-                                innerRadius={32}
-                                outerRadius={56}
-                                paddingAngle={2}
-                                dataKey="value"
-                                stroke="none"
-                            >
-                                {possessionData.map((entry, i) => (
-                                    <Cell key={i} fill={entry.fill} />
-                                ))}
-                            </Pie>
-                            <Tooltip content={(props) => <PossessionTooltip {...props} />} />
-                        </PieChart>
-                    </ResponsiveContainer>
+            {!isPossessionSparse && <>
+                <p className="drawer__note">{language === 'zh'
+                    ? `仅比较可判定的 ${coverage.toFixed(1)}% 时段`
+                    : `Shares within the ${coverage.toFixed(1)}% of play assigned to a team`}</p>
+                <div className="poss-row">
+                    <div className="chart-wrap chart-wrap--donut">
+                        <ResponsiveContainer width="100%" height="100%">
+                            <PieChart>
+                                <Pie
+                                    data={possessionData}
+                                    innerRadius={32}
+                                    outerRadius={56}
+                                    paddingAngle={2}
+                                    dataKey="value"
+                                    stroke="none"
+                                >
+                                    {possessionData.map((entry, i) => (
+                                        <Cell key={i} fill={entry.fill} />
+                                    ))}
+                                </Pie>
+                                <Tooltip content={(props) => <PossessionTooltip {...props} />} />
+                            </PieChart>
+                        </ResponsiveContainer>
+                    </div>
+                    <div className="poss-row__legend">
+                        <div><span className="poss-dot poss-dot--t1" style={t1Color ? { background: t1Color } : {}} /> {t('dashboard.analytics.team1')} <strong>{t1.toFixed(1)}%</strong></div>
+                        <div><span className="poss-dot poss-dot--t2" style={t2Color ? { background: t2Color } : {}} /> {t('dashboard.analytics.team2')} <strong>{t2.toFixed(1)}%</strong></div>
+                    </div>
                 </div>
-                <div className="poss-row__legend">
-                    <div><span className="poss-dot poss-dot--t1" style={t1Color ? { background: t1Color } : {}} /> {t('dashboard.analytics.team1')} <strong>{t1.toFixed(1)}%</strong></div>
-                    <div><span className="poss-dot poss-dot--t2" style={t2Color ? { background: t2Color } : {}} /> {t('dashboard.analytics.team2')} <strong>{t2.toFixed(1)}%</strong></div>
-                    {neutral > 0 && <div><span className="poss-dot poss-dot--neutral" /> {t('dashboard.analytics.neutral')} <strong>{neutral.toFixed(1)}%</strong></div>}
-                </div>
-            </div>
-            <PossessionBar team1={t1} team2={t2} neutral={neutral} t1Color={t1Color} t2Color={t2Color} neutralLabel={t('dashboard.analytics.neutral')} />
+                <PossessionBar team1={t1} team2={t2} t1Color={t1Color} t2Color={t2Color} />
+            </>}
 
             {periodData.length > 0 && (
                 <>
-                    <h4 className="drawer__subhead">{t('dashboard.analytics.byPeriodDistance')}</h4>
+                    <h4 className="drawer__subhead">{uncalibrated
+                        ? (language === 'zh' ? '辅助标定片段估算' : 'Estimates for calibrated segments')
+                        : t('dashboard.analytics.byPeriodDistance')}</h4>
                     <div className="chart-wrap" style={{ height: 140 }}>
                         <ResponsiveContainer width="100%" height="100%">
                             <BarChart data={periodData} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
@@ -324,7 +347,9 @@ export default function DataAnalysisPanel({ playerSummary }) {
                         <tbody>
                             {periodData.map((seg, i) => (
                                 <tr key={i}>
-                                    <td>{seg.name}</td>
+                                    <td>{seg.name}{seg.analyzed > 0 && <small style={{ display: 'block' }}>
+                                        {language === 'zh' ? `本片段有效分析 ${seg.analyzed} 秒` : `${seg.analyzed} s analyzed in this segment`}
+                                    </small>}</td>
                                     <td>{formatMetric(seg.distance, ' m', 0, cannotMeasure)}</td>
                                     <td>{formatMetric(seg.avg, ' km/h', 1, cannotMeasure)}</td>
                                     <td>{formatMetric(seg.max, ' km/h', 1, cannotMeasure)}</td>

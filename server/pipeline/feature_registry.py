@@ -301,4 +301,8 @@ def get_all_artifact_files() -> set[str]:
         "vertical_crop_manifest.json",
     }
     spec_artifacts = {spec.artifact_filename for spec in FEATURE_SPECS.values()}
-    return base_artifacts | spec_artifacts
+    localized = {name[:-4] + ".zh.png" for name in spec_artifacts if name.endswith(".png")}
+    localized.add("minimap_replay.zh.mp4")
+    localized.update(f"ai_summary_{mode}{suffix}.md" for mode in ("team", "player")
+                     for suffix in ("", ".en"))
+    return base_artifacts | spec_artifacts | localized

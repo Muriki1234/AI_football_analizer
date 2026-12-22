@@ -154,7 +154,7 @@ export function panoramaPositions(panorama, index, calibration, pitch) {
     const { forward, inverse } = calibration;
     const positions = panorama.frames[index].flatMap((dot) => {
         const [x, y] = project(inverse, dot.x / 960, dot.y / 960);
-        if (!Number.isFinite(x + y) || x < -0.04 || x > 1.04 || y < -0.04 || y > 1.04 || 1 + forward[6] * x + forward[7] * y <= 0.02) {
+        if (!Number.isFinite(x + y) || x < -1 / 105 || x > 1 + 1 / 105 || y < -1 / 68 || y > 1 + 1 / 68 || 1 + forward[6] * x + forward[7] * y <= 0.02) {
             return [];
         }
         const cx = Math.max(0, Math.min(1, x));
@@ -166,10 +166,11 @@ export function panoramaPositions(panorama, index, calibration, pitch) {
 
 export function panoramaBallPosition(panorama, index, calibration, pitch) {
     const ballDot = panorama?.ball?.[index];
-    if (!calibration || !ballDot || !Number.isFinite(ballDot.x) || !Number.isFinite(ballDot.y)) return null;
+    const [u, v] = Array.isArray(ballDot) ? ballDot : [ballDot?.x, ballDot?.y];
+    if (!calibration || !Number.isFinite(u) || !Number.isFinite(v)) return null;
     const { forward, inverse } = calibration;
-    const [x, y] = project(inverse, ballDot.x / 960, ballDot.y / 960);
-    if (!Number.isFinite(x + y) || x < -0.06 || x > 1.06 || y < -0.06 || y > 1.06 || 1 + forward[6] * x + forward[7] * y <= 0.02) {
+    const [x, y] = project(inverse, u / 960, v / 960);
+    if (!Number.isFinite(x + y) || x < -1 / 105 || x > 1 + 1 / 105 || y < -1 / 68 || y > 1 + 1 / 68 || 1 + forward[6] * x + forward[7] * y <= 0.02) {
         return null;
     }
     return [Math.max(0, Math.min(1, x)) * pitch.length, Math.max(0, Math.min(1, y)) * pitch.width];

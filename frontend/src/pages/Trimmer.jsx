@@ -1,3 +1,4 @@
+import { localizedMessage } from '../i18n/messages';
 /**
  * MatchPeriods page — formerly Trimmer.
  *
@@ -119,7 +120,7 @@ export default function Trimmer() {
                     toast.error(t('trimmer.checkingDuration'));
                 }
             } catch (e) {
-                toast.error(e.message);
+                toast.error(localizedMessage(e.message, lang, t('common.error')));
             }
         })();
     }, [sessionId, t]);

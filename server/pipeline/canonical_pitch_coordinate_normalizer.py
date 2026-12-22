@@ -65,6 +65,8 @@ class CanonicalPitchCoordinateNormalizer:
         self,
         raw_pos: Union[Sequence[float], np.ndarray],
         allow_run_off: bool = True,
+        *,
+        source_unit_hint: Optional[str] = None,
     ) -> Optional[NormalizedPitchPoint]:
         """
         Normalize raw position coordinates into canonical FIFA pitch space (meters).
@@ -74,6 +76,8 @@ class CanonicalPitchCoordinateNormalizer:
           - Padded Soccana grid to unpadded FIFA pitch
           - Out-of-bounds rejection and run-off clamping
         """
+        if source_unit_hint not in (None, "centimeters", "meters", "padded_meters"):
+            raise ValueError("Unsupported pitch coordinate unit")
         if raw_pos is None or len(raw_pos) < 2:
             return None
 
@@ -102,7 +106,7 @@ class CanonicalPitchCoordinateNormalizer:
                 if 1.6 < aspect < 1.9:
                     is_screen_pixel = True
 
-        if is_screen_pixel:
+        if is_screen_pixel and source_unit_hint is None:
             return NormalizedPitchPoint(
                 x_m=0.0,
                 y_m=0.0,
@@ -119,7 +123,9 @@ class CanonicalPitchCoordinateNormalizer:
 
         # Centimeter scale on a 12000x7000 pitch typically has values in thousands (>300)
         # and both coordinates positive. Outliers with negative values or small magnitudes are meters.
-        if (rx > 250.0 and ry > 100.0 and rx > 0 and ry > 0) or (rx > 350.0 and ry >= 0):
+        if source_unit_hint == "centimeters" or (
+            source_unit_hint is None and ((rx > 250.0 and ry > 100.0) or (rx > 350.0 and ry >= 0))
+        ):
             # In centimeters
             source_unit = "centimeters"
             x_m = rx / 100.0
@@ -127,7 +133,11 @@ class CanonicalPitchCoordinateNormalizer:
 
         # 3. Handle Soccana Grid Mapping (120x70m with 7.5m / 1.0m margins)
         if self.source_is_soccana_padded:
-            if (source_unit == "centimeters" and rx <= 13000.0 and ry <= 8000.0) or (105.0 < x_m <= 125.0 and 0.0 <= y_m <= 75.0):
+            if (
+                (source_unit == "centimeters" and rx <= 13000.0 and ry <= 8000.0)
+                or source_unit_hint == "padded_meters"
+                or (source_unit_hint is None and 105.0 < x_m <= 125.0 and 0.0 <= y_m <= 75.0)
+            ):
                 # Raw point comes from Soccana 120x70 coordinate model
                 source_unit = "soccana_padded"
                 # Strip 7.5m left margin and 1.0m top margin, then scale to FIFA
@@ -187,14 +197,24 @@ class CanonicalPitchCoordinateNormalizer:
         # Check position_transformed first (in meters or Soccana)
         pos = info.get("position_transformed")
         if pos is not None and len(pos) == 2:
-            res = self.normalize(pos, allow_run_off=allow_run_off)
+            hint = None
+            if info.get("coordinate_space") == "single_view_metrology":
+                hint = "meters"
+            elif info.get("raw_pitch_position") is not None:
+                hint = "padded_meters"
+            res = self.normalize(pos, allow_run_off=allow_run_off, source_unit_hint=hint)
             if res is not None and res.is_valid:
                 return (res.x_m, res.y_m)
 
         # Fallback to position_minimap (cm)
         pos_mm = info.get("position_minimap")
         if pos_mm is not None and len(pos_mm) == 2:
-            res = self.normalize(pos_mm, allow_run_off=allow_run_off)
+            # Legacy imports can store metric values under the minimap key.
+            try:
+                hint = "centimeters" if float(pos_mm[0]) > 125 or float(pos_mm[1]) > 75 else None
+            except (ValueError, TypeError):
+                return None
+            res = self.normalize(pos_mm, allow_run_off=allow_run_off, source_unit_hint=hint)
             if res is not None and res.is_valid:
                 return (res.x_m, res.y_m)
 

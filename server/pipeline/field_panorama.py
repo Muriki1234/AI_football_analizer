@@ -292,12 +292,66 @@ def compose_panorama_homography_cm(reg_matrix, fit_inverse, frame_w, frame_h):
     return h_cm
 
 
+def merge_pitch_homographies(manual, automatic, players):
+    """Fill manual gaps only if adjacent overlap supports the same orientation and scale."""
+    result = list(manual)
+    if automatic is None or len(automatic) != len(manual):
+        return result
+
+    def agrees(i):
+        if automatic[i] is None:
+            return False
+        feet = []
+        for row in players[i].values():
+            if row.get("on_pitch") is False or row.get("homography_stale"):
+                continue
+            box = row.get("bbox")
+            if box is not None and len(box) == 4:
+                feet.append(((box[0]+box[2])/2, box[3]))
+        if len(feet) < 3:
+            return False
+        a = project(np.asarray(automatic[i], dtype=float), feet)
+        b = project(np.asarray(manual[i], dtype=float), feet)
+        # Require spatial spread so a mirrored pitch cannot agree just at midfield.
+        return (np.ptp(b[:, 0]) >= 1000 and np.ptp(b[:, 1]) >= 500
+                and np.percentile(np.linalg.norm(a-b, axis=1), 75) <= 150)
+
+    i = 0
+    while i < len(manual):
+        if manual[i] is not None:
+            i += 1
+            continue
+        start = i
+        while i < len(manual) and manual[i] is None:
+            i += 1
+        boundaries = [j for j in (start-1, i) if 0 <= j < len(manual)]
+        if boundaries and all(agrees(j) for j in boundaries):
+            result[start:i] = automatic[start:i]
+    return result
+
+
+def interpolate_registration(left, right, fraction):
+    """Interpolate in the image plane before projection to metric space."""
+    corners = np.array([[0,0], [PREVIEW_WIDTH,0], [PREVIEW_WIDTH,PREVIEW_HEIGHT],
+                        [0,PREVIEW_HEIGHT]], dtype=np.float32)
+    start, end = project(left, corners), project(right, corners)
+    # Reject abrupt jumps, reversals and views too close to a projection pole.
+    relative = project(np.linalg.inv(left) @ right, corners)
+    if (not np.isfinite(relative).all()
+            or np.max(np.linalg.norm(relative-corners, axis=1)) > PREVIEW_WIDTH * .15):
+        return None
+    target = (start + fraction * (end - start)).astype(np.float32)
+    if not cv.isContourConvex(target):
+        return None
+    return cv.getPerspectiveTransform(corners, target)
+
+
 def apply_prepared_panorama_calibration(
     video_path,
     tracks,
     prepared,
     stride=3,
-    max_stale_frames=18,
+    max_stale_frames=3,
     min_coverage=0.30,
 ):
     """Project all tracked players/ball/referees and build per-frame Soccana-cm
@@ -327,6 +381,7 @@ def apply_prepared_panorama_calibration(
 
         stride = max(1, int(stride))
         sampled_h = {}
+        registrations = {}
         reader.set(cv.CAP_PROP_POS_FRAMES, 0)
         for idx in range(total_tracks):
             if not reader.grab():
@@ -343,6 +398,7 @@ def apply_prepared_panorama_calibration(
             h_cm = compose_panorama_homography_cm(m_reg, fit_inv, vid_w, vid_h)
             if h_cm is not None:
                 sampled_h[idx] = h_cm
+                registrations[idx] = m_reg
     finally:
         reader.release()
 
@@ -351,26 +407,18 @@ def apply_prepared_panorama_calibration(
 
     reg_indices = sorted(sampled_h.keys())
     frame_homographies = [None] * total_tracks
-    stale_flags = [True] * total_tracks
-    pos_ptr = 0
     n_reg = len(reg_indices)
-    covered = 0
-    for fnum in range(total_tracks):
-        while pos_ptr + 1 < n_reg and reg_indices[pos_ptr + 1] <= fnum:
-            pos_ptr += 1
-        best_idx = reg_indices[pos_ptr]
-        best_dist = abs(fnum - best_idx)
-        if pos_ptr + 1 < n_reg:
-            nxt_idx = reg_indices[pos_ptr + 1]
-            nxt_dist = abs(nxt_idx - fnum)
-            if nxt_dist < best_dist:
-                best_idx = nxt_idx
-                best_dist = nxt_dist
-        if best_dist <= max_stale_frames:
-            frame_homographies[fnum] = sampled_h[best_idx].copy()
-            stale_flags[fnum] = bool(best_dist > stride)
-            covered += 1
-
+    for idx in reg_indices:
+        frame_homographies[idx] = sampled_h[idx]
+    for left, right in zip(reg_indices, reg_indices[1:]):
+        if right - left > min(stride, max_stale_frames):
+            continue
+        for i in range(left + 1, right):
+            matrix = interpolate_registration(registrations[left], registrations[right],
+                                               (i-left)/(right-left))
+            if matrix is not None:
+                frame_homographies[i] = compose_panorama_homography_cm(matrix, fit_inv, vid_w, vid_h)
+    covered = sum(matrix is not None for matrix in frame_homographies)
     coverage = covered / float(total_tracks)
     if coverage < min_coverage:
         return {
@@ -385,7 +433,6 @@ def apply_prepared_panorama_calibration(
         h_cm = frame_homographies[fnum]
         if h_cm is None:
             continue
-        is_stale = stale_flags[fnum]
         pos_targets = []
         pos_points = []
         for obj in ("players", "ball", "referees"):
@@ -393,7 +440,11 @@ def apply_prepared_panorama_calibration(
             if not isinstance(otracks, list) or fnum >= len(otracks):
                 continue
             for info in otracks[fnum].values():
-                pos = info.get("position_adjusted") or info.get("position")
+                # The registration already compensates camera motion, so use original pixels.
+                pos = info.get("position")
+                if obj == "ball" and info.get("bbox"):
+                    x1, _, x2, y2 = info["bbox"]
+                    pos = [(x1 + x2) / 2.0, y2]
                 if not pos:
                     bbox = info.get("bbox")
                     if bbox and len(bbox) == 4:
@@ -415,8 +466,10 @@ def apply_prepared_panorama_calibration(
             tx_c = max(0.0, min(tx, 120.0))
             ty_c = max(0.0, min(ty, 70.0))
             info["raw_pitch_position"] = [tx, ty]
-            info["on_pitch"] = bool(-3.0 <= tx <= 123.0 and -3.0 <= ty <= 73.0)
-            info["homography_stale"] = is_stale
+            # FIFA playing area inside the padded 120 x 70 m coordinate system.
+            info["on_pitch"] = bool(6.5 <= tx <= 113.5 and 0.0 <= ty <= 70.0)
+            info["panorama_outside"] = not info["on_pitch"]
+            info["homography_stale"] = False
             info["position_transformed"] = [tx_c, ty_c]
             info["position_minimap"] = [tx_c * 100.0, ty_c * 100.0]
 
