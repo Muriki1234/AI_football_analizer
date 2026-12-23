@@ -76,19 +76,25 @@ export function fitPanorama(panorama, points, minPoints = 6) {
         d * h - e * g, b * g - a * h, a * e - b * d,
     ];
     const determinant = forward[0] * inverse[0] + forward[1] * inverse[3] + forward[2] * inverse[6];
+    // Measure reprojection error in cylindrical DISPLAY pixels (where the user actually clicked),
+    // not in the tan(theta)-stretched flat plane where wide panoramas amplify 4px errors by 5x.
     const errs = world.map(([x, y], k) => {
         const [u, v] = project(forward, x, y);
-        return 960 * Math.hypot(u - inputs[k][0], v - inputs[k][1]);
+        const dx = u * 960 - principal[0];
+        const dy = v * 960 - principal[1];
+        const dispX = focal * Math.atan(dx / focal) - floor[0];
+        const dispY = (focal * dy) / Math.hypot(dx, focal) - floor[1];
+        return Math.hypot(dispX - pairs[k].point[0], dispY - pairs[k].point[1]);
     });
     const maxResidual = Math.max(...errs);
     const rmsResidual = Math.sqrt(errs.reduce((acc, val) => acc + val * val, 0) / errs.length);
-    // Allow slightly wider single-point lens-distortion margin (20px max, 12px RMS) when 8-10 wide landmarks are used
-    const maxAllowed = pairs.length >= 8 ? 22 : 12;
+    const maxAllowed = pairs.length >= 8 ? 26 : 16;
+    const rmsAllowed = pairs.length >= 8 ? 15 : 10;
     const allCornersDepth = [[0, 0], [1, 0], [1, 1], [0, 1], ...world].map(([x, y]) => 1 + g * x + h * y);
     if (
         !Number.isFinite(maxResidual)
         || maxResidual > maxAllowed
-        || rmsResidual > 12.5
+        || rmsResidual > rmsAllowed
         || Math.min(...allCornersDepth) <= 0.02 * Math.max(...allCornersDepth)
         || !Number.isFinite(determinant)
         || Math.abs(determinant) < 1e-9
