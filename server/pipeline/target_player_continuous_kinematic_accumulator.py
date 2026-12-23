@@ -247,12 +247,24 @@ class TargetPlayerContinuousKinematicAccumulator:
             else 0.0
         )
 
-        # Smooth peak speed using a 5-frame moving average to prevent single-frame spikes
+        # Smooth peak speed using a sustained 0.5s window after a 7-frame median filter
+        # to eliminate 1-3 frame homography/stride spikes (e.g. fake 37.5 km/h peaks
+        # when sprint_count == 0) while preserving genuine >=0.5s sprints.
         speeds = [pt.v_kmh for pt in self.history if not pt.is_gap]
-        if len(speeds) >= self.smoothing_window:
-            kernel = np.ones(self.smoothing_window) / self.smoothing_window
-            smoothed_speeds = np.convolve(speeds, kernel, mode="valid")
-            max_speed = float(np.max(smoothed_speeds))
+        peak_window = max(self.smoothing_window, int(round(self.fps * 0.5)))
+        if len(speeds) >= 7:
+            arr = np.asarray(speeds, dtype=np.float64)
+            # 7-frame running median eliminates <=3-frame transient jitter bursts
+            pad = np.pad(arr, (3, 3), mode="edge")
+            med = np.median(
+                np.lib.stride_tricks.sliding_window_view(pad, 7), axis=1
+            )
+            if len(med) >= peak_window:
+                kernel = np.ones(peak_window, dtype=np.float64) / peak_window
+                smoothed_speeds = np.convolve(med, kernel, mode="valid")
+                max_speed = float(np.max(smoothed_speeds))
+            else:
+                max_speed = float(np.max(med))
         elif speeds:
             max_speed = float(np.max(speeds))
         else:

@@ -90,11 +90,31 @@ export default function MultiSegmentConfig() {
 
     async function generatePanorama() {
         const request = ++calibrationRequest.current;
+        const cacheKey = `panorama_cache_${sessionId}`;
+        try {
+            const cachedRaw = sessionStorage.getItem(cacheKey);
+            if (cachedRaw) {
+                const cached = JSON.parse(cachedRaw);
+                if (cached?.preview && cached?.reference) {
+                    setCalibrationStep({ sessionId, status: 'marking', result: cached });
+                    return;
+                }
+            }
+        } catch {
+            // ignore storage errors
+        }
         setCalibrationStep({ sessionId, status: 'loading' });
         const periods = matchPeriodsFromNav || (await getSession(sessionId).catch(() => null))?.match_periods_sec;
         try {
             const result = await preparePanorama(sessionId, periods?.map(({ start, end }) => [start, end]));
             if (request !== calibrationRequest.current) return;
+            if (result?.preview && result?.reference) {
+                try {
+                    sessionStorage.setItem(cacheKey, JSON.stringify(result));
+                } catch {
+                    // ignore quota exceeded
+                }
+            }
             setCalibrationStep({ sessionId, status: result?.preview ? 'marking' : 'unavailable', result });
         } catch {
             if (request === calibrationRequest.current) setCalibrationStep({ sessionId, status: 'unavailable' });

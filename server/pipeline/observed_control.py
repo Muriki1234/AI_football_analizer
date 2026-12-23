@@ -167,7 +167,7 @@ def _team_sample(frame, group, ball):
     return "contact", (point, int(row["team"]), height, ratio)
 
 
-def estimate_team_control(tracks, fps, stride, ranges, *, carry_last_touch: bool = False, max_carry_seconds: float = 6.0):
+def estimate_team_control(tracks, fps, stride, ranges, *, carry_last_touch: bool = False, max_carry_seconds: float = 8.5):
     """Retrospective team continuity. Only personal observations can set has_ball.
 
     When carry_last_touch=True (production team-possession mode), carries the
@@ -278,8 +278,8 @@ def estimate_team_control(tracks, fps, stride, ranges, *, carry_last_touch: bool
                     else:
                         active_team = 0
                         last_touch_f = None
-            # Gently backfill short opening run before the first confirmed touch (<=2.5s)
-            if first_touch_f is not None and (first_touch_f - lo) <= int(round(2.5 * fps)):
+            # Gently backfill opening run before the first confirmed touch (<=4.5s)
+            if first_touch_f is not None and (first_touch_f - lo) <= int(round(4.5 * fps)):
                 for i in range(lo, first_touch_f):
                     if result[i] == 0 and sources[i] != "break":
                         result[i] = first_touch_team

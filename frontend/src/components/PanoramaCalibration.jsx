@@ -98,11 +98,11 @@ export default function PanoramaCalibration({ panorama, onApply, onClose, chines
             onMouseDown={(event) => event.stopPropagation()}
             onClick={(event) => event.stopPropagation()}
         >
-            <h2>{chinese ? '标记球场地标（8–10 点高精度标定）' : 'Mark pitch landmarks (8–10 point calibration)'}</h2>
+            <h2>{chinese ? '标记球场地标（6–10 点弹性标定）' : 'Mark pitch landmarks (6–10 point calibration)'}</h2>
             <p className="panorama-dialog__hint">
                 {chinese
-                    ? '按编号依次点击球门柱底部、中圈与中线交点、左右大禁区转角（共 10 个地标，标满 8–10 个点即可生成全场标定并计算球员真实跑动距离与速度；被遮挡的点可点上方编号切换跳过）。'
-                    : 'Click the goalpost bases, center-circle intersections, and penalty-box corners in order (8 to 10 landmarks; click any number below to skip an occluded corner).'}
+                    ? '按编号依次点击球门柱底部、中圈与中线交点、左右大禁区转角（标满 6 点即可应用；补齐大禁区角至 8–10 点精度更高；被遮挡的点可点上方编号跳过）。'
+                    : 'Click the goalpost bases, center-circle intersections, and penalty-box corners (6 points unlocks calibration; add 8–10 for higher accuracy).'}
             </p>
             <table className="panorama-dialog__guide">
                 <caption>{chinese ? '标点位置参考（点击编号可切换/重标）' : 'Landmark reference (click a number to jump)'}</caption>

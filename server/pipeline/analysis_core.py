@@ -1479,6 +1479,70 @@ def run_merged_streaming_pipeline(video_path: str, total_frames: int,
                     ds.xyxy[:, 1] += float(y_offset)
                     ds.xyxy[:, 3] += float(y_offset)
                 tracker._process_detections(ds, global_idx, tracks)
+                # Dropout-frame local high-res crop ball recovery (SAHI-style ROI):
+                # Only triggers when full-frame YOLO missed the ball while a recent ball track exists.
+                if (
+                    1 not in tracks["ball"][global_idx]
+                    and getattr(tracker, "_last_ball_state", None) is not None
+                    and getattr(tracker, "ball_id", None) is not None
+                ):
+                    _lf, _lcx, _lcy = tracker._last_ball_state
+                    _gap = global_idx - _lf
+                    if 0 < _gap <= 18:
+                        _img = chunk[local_idx]
+                        _ih, _iw = _img.shape[:2]
+                        _half_crop = 224
+                        _x0 = max(0, min(_iw - 2 * _half_crop, int(round(_lcx)) - _half_crop))
+                        _y0 = max(0, min(_ih - 2 * _half_crop, int(round(_lcy)) - _half_crop))
+                        _x1 = min(_iw, _x0 + 2 * _half_crop)
+                        _y1 = min(_ih, _y0 + 2 * _half_crop)
+                        if (_x1 - _x0) >= 64 and (_y1 - _y0) >= 64:
+                            try:
+                                _crop_res = tracker.model.predict(
+                                    [_img[_y0:_y1, _x0:_x1]],
+                                    conf=0.10,
+                                    iou=0.45,
+                                    imgsz=640,
+                                    half=yolo_half,
+                                    verbose=False,
+                                )[0]
+                                if _crop_res.boxes is not None and len(_crop_res.boxes) > 0:
+                                    _c_xyxy = _crop_res.boxes.xyxy.cpu().numpy()
+                                    _c_cls = _crop_res.boxes.cls.cpu().numpy().astype(int)
+                                    _c_conf = _crop_res.boxes.conf.cpu().numpy()
+                                    _best_rec = None
+                                    _best_dist = float("inf")
+                                    _max_r = max(120.0, 42.0 * _gap)
+                                    for _ci in range(len(_c_cls)):
+                                        if int(_c_cls[_ci]) != tracker.ball_id or float(_c_conf[_ci]) < 0.14:
+                                            continue
+                                        _bx1 = float(_c_xyxy[_ci][0]) + _x0
+                                        _by1 = float(_c_xyxy[_ci][1]) + _y0
+                                        _bx2 = float(_c_xyxy[_ci][2]) + _x0
+                                        _by2 = float(_c_xyxy[_ci][3]) + _y0
+                                        _bw, _bh = _bx2 - _bx1, _by2 - _by1
+                                        if _bw <= 1.0 or _bh <= 1.0 or max(_bw, _bh) > 100.0:
+                                            continue
+                                        _bcx, _bcy = 0.5 * (_bx1 + _bx2), 0.5 * (_by1 + _by2)
+                                        _d = math.hypot(_bcx - _lcx, _bcy - _lcy)
+                                        if _d <= _max_r and _d < _best_dist:
+                                            _best_dist = _d
+                                            _best_rec = {
+                                                "bbox": [_bx1, _by1, _bx2, _by2],
+                                                "detector_bbox": [_bx1, _by1, _bx2, _by2],
+                                                "confidence": float(_c_conf[_ci]),
+                                                "interpolated": False,
+                                                "observation_source": "detector",
+                                                "source_frame": global_idx,
+                                                "crop_recovered": True,
+                                            }
+                                    if _best_rec is not None:
+                                        tracks["ball"][global_idx][1] = _best_rec
+                                        tracks.setdefault("raw_ball_candidates", {}).setdefault(global_idx, []).append(_best_rec)
+                                        _bb = _best_rec["bbox"]
+                                        tracker._last_ball_state = (global_idx, 0.5 * (_bb[0] + _bb[2]), 0.5 * (_bb[1] + _bb[3]))
+                            except Exception:
+                                pass
                 if tracklet_color_collector is not None:
                     tracklet_color_collector.collect_frame(
                         global_idx, tracks["players"][global_idx], chunk[local_idx])

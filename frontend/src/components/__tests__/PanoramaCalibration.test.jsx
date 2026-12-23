@@ -33,14 +33,14 @@ describe('Panorama calibration', () => {
         expect(screen.getByRole('status').textContent).toContain('画面左边球门 · 靠近镜头的门柱底部');
         const apply = screen.getByRole('button', { name: /应用标定.*并选择球员/ });
         expect(apply.disabled).toBe(true);
-        // Clicking 7 marks is not enough (minimum is 8)
-        for (const [clientX, clientY] of marks10.slice(0, 7)) fireEvent.click(image, { clientX, clientY });
+        // Clicking 5 marks is not enough (minimum is 6)
+        for (const [clientX, clientY] of marks10.slice(0, 5)) fireEvent.click(image, { clientX, clientY });
         expect(apply.disabled).toBe(true);
-        // 8th mark unlocks apply
-        fireEvent.click(image, { clientX: marks10[7][0], clientY: marks10[7][1] });
+        // 6th mark unlocks apply
+        fireEvent.click(image, { clientX: marks10[5][0], clientY: marks10[5][1] });
         expect(apply.disabled).toBe(false);
-        // Clicking the remaining 2 marks (total 10) keeps it valid
-        for (const [clientX, clientY] of marks10.slice(8)) fireEvent.click(image, { clientX, clientY });
+        // Clicking the remaining 4 marks (total 10) keeps it valid
+        for (const [clientX, clientY] of marks10.slice(6)) fireEvent.click(image, { clientX, clientY });
         expect(apply.disabled).toBe(false);
         fireEvent.click(apply);
         const [fit] = onApply.mock.calls[0];

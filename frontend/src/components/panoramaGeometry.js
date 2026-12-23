@@ -11,7 +11,7 @@ export const LANDMARKS = [
     [88.5, 54.16],  // 10: Right penalty area corner · near
 ];
 
-export const MIN_CALIBRATION_POINTS = 8;
+export const MIN_CALIBRATION_POINTS = 6;
 
 function project(matrix, x, y) {
     const z = matrix[6] * x + matrix[7] * y + matrix[8];
@@ -128,12 +128,13 @@ export function calibrationLines(panorama, fit) {
         return [0.5 + (Math.cos(theta) * 9.15) / 105, 0.5 + (Math.sin(theta) * 9.15) / 68];
     });
     const halfway = sampleSegment(0.5, 0.0, 0.5, 1.0, 32);
-    const outerBoundary = [
-        ...sampleSegment(0, 0, 1, 0, 28),
-        ...sampleSegment(1, 0, 1, 1, 20),
-        ...sampleSegment(1, 1, 0, 1, 28),
-        ...sampleSegment(0, 1, 0, 0, 20),
-    ];
+    // Keep the 4 touchlines/goal lines as separate edges and split any line whenever
+    // points cross behind the central camera plane (z <= 0.06) so SVG never draws a
+    // stray diagonal chord across the grass.
+    const farTouchline = sampleSegment(0, 0, 1, 0, 32);
+    const rightGoalLine = sampleSegment(1, 0, 1, 1, 24);
+    const nearTouchline = sampleSegment(1, 1, 0, 1, 32);
+    const leftGoalLine = sampleSegment(0, 1, 0, 0, 24);
     const py0 = 13.84 / 68;
     const py1 = 54.16 / 68;
     const pxL = 16.5 / 105;
@@ -149,14 +150,37 @@ export function calibrationLines(panorama, fit) {
         ...sampleSegment(pxR, py1, 1, py1, 14),
     ];
 
-    return [circle, halfway, outerBoundary, leftPenaltyBox, rightPenaltyBox].map((line) =>
-        line
-            .filter(([x, y]) => fit.forward[6] * x + fit.forward[7] * y + fit.forward[8] > 0.06)
-            .map(toDisplay)
-            .filter(([x, y]) => Number.isFinite(x) && Number.isFinite(y))
-            .map(([x, y]) => `${Math.max(-panoramaSize[0], Math.min(x, panoramaSize[0] * 2))},${Math.max(-panoramaSize[1], Math.min(y, panoramaSize[1] * 2))}`)
-            .join(' '),
-    ).filter(Boolean);
+    const splitVisiblePolylines = (pts) => {
+        const segments = [];
+        let current = [];
+        for (const [x, y] of pts) {
+            const z = fit.forward[6] * x + fit.forward[7] * y + fit.forward[8];
+            if (z > 0.06) {
+                const [dx, dy] = toDisplay([x, y]);
+                if (Number.isFinite(dx) && Number.isFinite(dy)) {
+                    const cx = Math.max(-panoramaSize[0], Math.min(dx, panoramaSize[0] * 2));
+                    const cy = Math.max(-panoramaSize[1], Math.min(dy, panoramaSize[1] * 2));
+                    current.push(`${cx},${cy}`);
+                    continue;
+                }
+            }
+            if (current.length >= 2) segments.push(current.join(' '));
+            current = [];
+        }
+        if (current.length >= 2) segments.push(current.join(' '));
+        return segments;
+    };
+
+    return [
+        circle,
+        halfway,
+        farTouchline,
+        rightGoalLine,
+        nearTouchline,
+        leftGoalLine,
+        leftPenaltyBox,
+        rightPenaltyBox,
+    ].flatMap(splitVisiblePolylines);
 }
 
 export function panoramaPositions(panorama, index, calibration, pitch) {
