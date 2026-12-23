@@ -90,12 +90,14 @@ export function fitPanorama(panorama, points, minPoints = 6) {
     const rmsResidual = Math.sqrt(errs.reduce((acc, val) => acc + val * val, 0) / errs.length);
     const maxAllowed = pairs.length >= 8 ? 26 : 16;
     const rmsAllowed = pairs.length >= 8 ? 15 : 10;
-    const allCornersDepth = [[0, 0], [1, 0], [1, 1], [0, 1], ...world].map(([x, y]) => 1 + g * x + h * y);
+    // Check depth positivity on the marked landmarks + pitch center (not unviewed near-touchline
+    // corner flags [0,1]/[1,1], which legitimately cross z<=0 behind a sideline camera's central plane).
+    const landmarkDepths = [[0.5, 0.5], ...world].map(([x, y]) => 1 + g * x + h * y);
     if (
         !Number.isFinite(maxResidual)
         || maxResidual > maxAllowed
         || rmsResidual > rmsAllowed
-        || Math.min(...allCornersDepth) <= 0.02 * Math.max(...allCornersDepth)
+        || Math.min(...landmarkDepths) <= 0.02 * Math.max(...landmarkDepths)
         || !Number.isFinite(determinant)
         || Math.abs(determinant) < 1e-9
     ) {
@@ -149,10 +151,12 @@ export function calibrationLines(panorama, fit) {
 
     return [circle, halfway, outerBoundary, leftPenaltyBox, rightPenaltyBox].map((line) =>
         line
+            .filter(([x, y]) => fit.forward[6] * x + fit.forward[7] * y + fit.forward[8] > 0.06)
             .map(toDisplay)
-            .map(([x, y]) => `${Math.max(-panoramaSize[0], Math.min(x, panoramaSize[0] * 2))},${y}`)
+            .filter(([x, y]) => Number.isFinite(x) && Number.isFinite(y))
+            .map(([x, y]) => `${Math.max(-panoramaSize[0], Math.min(x, panoramaSize[0] * 2))},${Math.max(-panoramaSize[1], Math.min(y, panoramaSize[1] * 2))}`)
             .join(' '),
-    );
+    ).filter(Boolean);
 }
 
 export function panoramaPositions(panorama, index, calibration, pitch) {
