@@ -211,15 +211,21 @@ def resolve_global_ball_trajectory(
             ptp_y = float(np.ptp(coords[cluster, 1]))
             if max(ptp_x, ptp_y) > 12.0:
                 continue
-            # Require simultaneous co-occurrence of another ball (>45px away) during the
-            # same [c_min_f, c_max_f] window so single-ball restarts are never suppressed.
+            # Require simultaneous co-occurrence of another CONFIDENT (>=0.35) AND MOVING (>=25px)
+            # ball (>45px away) during the same [c_min_f, c_max_f] window so weak background noise
+            # never suppresses a genuine dead-ball restart.
             far_in_window = active_idx[
                 ((dx * dx + dy * dy) > (45.0 * 45.0))
                 & (fidxs_arr[active_idx] >= c_min_f)
                 & (fidxs_arr[active_idx] <= c_max_f)
+                & (confs_arr[active_idx] >= 0.35)
             ]
             if len(np.unique(fidxs_arr[far_in_window])) >= 3:
-                if not any(int(c) in protected for c in cluster):
+                far_ptp = max(
+                    float(np.ptp(coords[far_in_window, 0])),
+                    float(np.ptp(coords[far_in_window, 1])),
+                )
+                if far_ptp >= 25.0 and not any(int(c) in protected for c in cluster):
                     keep_mask[cluster] = False
             checked_static.update(int(c) for c in cluster)
 
