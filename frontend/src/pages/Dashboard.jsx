@@ -35,6 +35,7 @@ import MinimapOverlay from '../components/MinimapOverlay';
 import HeatmapCanvas from '../components/HeatmapCanvas';
 import TelestrationCanvas from '../components/TelestrationCanvas';
 import DataAnalysisPanel from '../components/DataAnalysisPanel';
+import CoachReviewPanel from '../components/CoachReviewPanel';
 import PitchZoneAnalysisPanel from '../components/PitchZoneAnalysisPanel';
 import { useLanguage } from '../i18n/LanguageContext';
 import './Dashboard.css';
@@ -1131,6 +1132,12 @@ export default function Dashboard() {
                                     <span>{t('dashboard.dataAnalysis')}</span>
                                 </div>
                                 <DataAnalysisPanel playerSummary={playerSummaryJson} />
+                                <CoachReviewPanel
+                                    coachReview={playerSummaryJson?.coach_review || playerSummaryJson?.overall?.coach_review}
+                                    teamColors={playerSummaryJson?.team_colors_hex || playerSummaryJson?.overall?.team_colors_hex}
+                                    videoRef={heroVideoRef}
+                                    lang={lang}
+                                />
                                 {Object.entries(media[sessionId] || {}).map(([type, urls]) => {
                                     const chart = tacticalCharts.find(c => c.feature === type);
                                     const names = lang === 'zh'

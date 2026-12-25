@@ -1591,6 +1591,20 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
             sm.update_status(session_id, "analyzing", progress=88,
                              stage="possession_detection")
             _t = _time.perf_counter()
+            try:
+                from .coach_intelligence import refine_referee_and_goalkeeper_teams
+                _role_diag = refine_referee_and_goalkeeper_teams(
+                    tracks, player_final_team, team_classifier=team_classifier, frame_w=_vid_w
+                )
+                if _role_diag.get("referees_excluded") or _role_diag.get("goalkeepers_assigned"):
+                    print(
+                        f"[INFO] Role-aware team refinement: excluded {_role_diag['referees_excluded']} referee(s), "
+                        f"assigned {_role_diag['goalkeepers_assigned']} goalkeeper(s) "
+                        f"(left=T{_role_diag['left_defending_team']}, right=T{_role_diag['right_defending_team']})"
+                    )
+            except Exception as _role_exc:
+                print(f"[WARN] Referee/GK team refinement skipped: {_role_exc}")
+            _player_roles = tracks.get("player_roles") or {}
             for i, p_tracks in enumerate(tracks["players"]):
                 for pid, info in p_tracks.items():
                     if not info:
@@ -1598,12 +1612,14 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
                     tid = player_final_team.get(pid)
                     if tid is None and team_classifier is not None:
                         pred_res = team_classifier.predict(pid)
-                        tid = pred_res.get("team_id")
+                        tid = 0 if pred_res.get("is_referee") else pred_res.get("team_id")
                     if tid is None:
                         tid = 0
                     player_final_team[pid] = tid
                     info["team"]       = tid
-                    info["team_color"] = team_assigner.team_colors.get(tid, np.array([0,0,0]))
+                    if pid in _player_roles:
+                        info["role"] = _player_roles[pid]
+                    info["team_color"] = team_assigner.team_colors.get(tid, np.array([128, 128, 128]))
 
             ranges = [(seg["start_frame"], seg["end_frame"]) for seg in (segments or [])
                       if seg["type"] in _MATCH_SEGMENT_TYPES] or [(0, total)]
@@ -1788,6 +1804,19 @@ def run_global_analysis(session_id: str, session: dict, sm: SessionManager):
             team_colors=team_assigner.team_colors,
             target_positions=None if _use_metrology_target else target_positions,
         )
+        try:
+            from .coach_intelligence import compute_coach_review_package
+            if isinstance(player_summary, dict):
+                player_summary["coach_review"] = compute_coach_review_package(
+                    tracks,
+                    tracked_bboxes,
+                    team_control,
+                    fps=fps,
+                    segments=segments,
+                    target_positions=target_positions,
+                )
+        except Exception as _coach_exc:
+            print(f"[WARN] Coach review package skipped: {_coach_exc}")
         if _use_metrology_target and _metrology_target_summary and isinstance(player_summary, dict):
             player_summary.update(_metrology_target_summary)
             player_summary.pop("analytics_contract", None)
