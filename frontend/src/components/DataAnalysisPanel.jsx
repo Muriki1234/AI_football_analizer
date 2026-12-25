@@ -185,11 +185,7 @@ export default function DataAnalysisPanel({ playerSummary }) {
         ? (language === 'zh' ? '已停用' : 'Disabled')
         : (isDistanceTruncated ? (trackingCov !== null && trackingCov < 25 ? (language === 'zh' ? '片段不完整' : 'Partial') : (language === 'zh' ? '数值偏低' : 'Low')) : null);
 
-    // A focal player's time on the ball says nothing about team coverage.
-    const reported = numberOrNull(overall.control_coverage_pct);
-    const coverage = Number.isFinite(assigned) && first >= 0 && second >= 0 && assigned <= 100.1
-        ? Math.min(100, Math.max(0, Math.min(reported ?? assigned, assigned))) : 0;
-    const isPossessionSparse = Boolean(overall.possession_unavailable_reason) || !assigned || coverage <= 90;
+    const isPossessionUnavailable = Boolean(overall.possession_unavailable_reason) || !Number.isFinite(assigned) || assigned <= 0;
 
     return (
         <div className="drawer__section-body">
@@ -280,12 +276,10 @@ export default function DataAnalysisPanel({ playerSummary }) {
                 </div>
             ) : <p className="drawer__note">{cannotMeasure}</p>}
 
-            <h4 className="drawer__subhead">{overall.control_method === 'visible_control'
-                ? (language === 'zh' ? '可见控球时间占比' : 'Visible control')
-                : t('dashboard.analytics.teamPossession')}</h4>
-            {isPossessionSparse && (
+            <h4 className="drawer__subhead">{t('dashboard.analytics.teamPossession')}</h4>
+            {isPossessionUnavailable && (
                 <p className="drawer__note" style={{ color: '#fbbf24', borderLeft: '3px solid #f59e0b', margin: '4px 0 10px 0', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <HiExclamationTriangle /> {localizedMessage(overall.possession_unavailable_reason, language, language === 'zh' ? `可判断队伍的时长占 ${coverage.toFixed(1)}%。覆盖超过 90% 才比较两队控球比例。` : `Team assigned for ${coverage.toFixed(1)}% of play. More than 90% coverage is required to compare teams.`)}
+                    <HiExclamationTriangle /> {localizedMessage(overall.possession_unavailable_reason, language, language === 'zh' ? '暂无有效控球数据。' : 'No team possession data available.')}
                 </p>
             )}
             {overall.pass_events_unavailable_reason && (
@@ -293,10 +287,7 @@ export default function DataAnalysisPanel({ playerSummary }) {
                     <HiInformationCircle /> {localizedMessage(overall.pass_events_unavailable_reason, language, language === 'zh' ? '证据不足，无法可靠判断传球。' : 'Insufficient evidence to identify passes reliably.')}
                 </p>
             )}
-            {!isPossessionSparse && <>
-                <p className="drawer__note">{language === 'zh'
-                    ? `仅比较可判定的 ${coverage.toFixed(1)}% 时段`
-                    : `Shares within the ${coverage.toFixed(1)}% of play assigned to a team`}</p>
+            {!isPossessionUnavailable && <>
                 <div className="poss-row">
                     <div className="chart-wrap chart-wrap--donut">
                         <ResponsiveContainer width="100%" height="100%">

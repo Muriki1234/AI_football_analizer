@@ -218,11 +218,11 @@ def control_badge(language, coverage, first):
     else:
         font = ImageFont.load_default()
     if language == "zh" and font_path:
-        title = f"球队球权可判定时间占比  {coverage:.1f}%"
-        line = "覆盖不足，暂不显示控球比例" if first is None else f"可判定时段   一队 {first}%    二队 {100-first}%"
+        title = "控球率"
+        line = "等待球权统计..." if first is None else f"一队 {first}%    二队 {100-first}%"
     else:
-        title = f"Team assignment coverage  {coverage:.1f}%"
-        line = "Insufficient coverage for a team split" if first is None else f"Assigned time   Team 1 {first}%   Team 2 {100-first}%"
+        title = "Ball Possession"
+        line = "Waiting for possession..." if first is None else f"Team 1 {first}%   Team 2 {100-first}%"
     draw.text((10, 2), title, fill="#a3b5ce", font=font)
     draw.text((10, 25), line, fill="white", font=font)
     return np.asarray(panel)[:, :, ::-1]

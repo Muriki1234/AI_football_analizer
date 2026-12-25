@@ -177,12 +177,15 @@ class MatchReportBundlePackager:
             t1 = sum(1 for c in team_ctrl if c == 1)
             t2 = sum(1 for c in team_ctrl if c == 2)
             tot = len(team_ctrl)
+            known = t1 + t2
+            t1_pct = round(t1 / known * 100, 1) if known > 0 else 0.0
+            t2_pct = round(100.0 - t1_pct, 1) if known > 0 else 0.0
             kpis["control_method"] = cache.get("control_method", "legacy")
-            kpis["control_coverage_pct"] = round((t1 + t2) / tot * 100, 1)
+            kpis["control_coverage_pct"] = round(known / tot * 100, 1)
             kpis["possession_pct"] = {
-                "team1": round(t1 / tot * 100, 1),
-                "team2": round(t2 / tot * 100, 1),
-                "unknown": round((tot - t1 - t2) / tot * 100, 1),
+                "team1": t1_pct,
+                "team2": t2_pct,
+                "unknown": 0.0,
             }
 
         # Check for shot summary

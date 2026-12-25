@@ -2640,7 +2640,7 @@ def render_minimap_frame(frame_idx: int, tracks: dict,
     total = frame_idx + 1
     known = t1c + t2c
     badge = control_badge(language, round(100 * known / total, 1),
-                          round(100 * t1c / known) if known * 10 > total * 9 else None)
+                          round(100 * t1c / known) if known > 0 else None)
     scale = min(1., (w - 10) / badge.shape[1], (h - 10) / badge.shape[0])
     if 0 < scale < 1:
         badge = cv2.resize(badge, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)

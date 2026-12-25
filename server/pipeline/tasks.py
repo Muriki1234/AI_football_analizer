@@ -2104,13 +2104,16 @@ def _summary_for_range(tracks: dict, tracked_bboxes: dict, team_control: list,
         avg_speed_val = spd_res.get("avg_speed_kmh")
         max_speed_val = spd_res.get("max_speed_kmh")
 
+    known_ctrl = t1 + t2
+    t1_pct = round(100.0 * t1 / known_ctrl, 1) if known_ctrl > 0 else 0.0
+    t2_pct = round(100.0 - t1_pct, 1) if known_ctrl > 0 else 0.0
     res = {
         **_speed_fields(speeds, rejected_count),
         "total_distance_m":     round(dist_val, 0) if dist_val is not None else None,
         "possession_seconds":   round(has_ball_count / fps,      1),
-        "team1_possession_pct": round(t1 / total_ctrl * 100,     1),
-        "team2_possession_pct": round(t2 / total_ctrl * 100,     1),
-        "neutral_possession_pct": round(neu / total_ctrl * 100,  1),
+        "team1_possession_pct": t1_pct,
+        "team2_possession_pct": t2_pct,
+        "neutral_possession_pct": 0.0,
         "control_coverage_pct": round((t1 + t2) / total_ctrl * 100, 1),
         "control_method": "team_continuity" if "team_control_source" in tracks else "visible_control",
         "possession_switches":  possession_switches,
@@ -2212,13 +2215,16 @@ def _compute_player_summary(tracks: dict, tracked_bboxes: dict,
         avg_speed_val = spd_res.get("avg_speed_kmh")
         max_speed_val = spd_res.get("max_speed_kmh")
 
+    known_ctrl = t1 + t2
+    t1_pct = round(100.0 * t1 / known_ctrl, 1) if known_ctrl > 0 else 0.0
+    t2_pct = round(100.0 - t1_pct, 1) if known_ctrl > 0 else 0.0
     overall = {
         **_speed_fields(speeds, rejected_count),
         "total_distance_m":     round(dist_val, 0) if dist_val is not None else None,
         "possession_seconds":   round(has_ball_count / fps,      1),
-        "team1_possession_pct": round(t1 / total_ctrl * 100,     1),
-        "team2_possession_pct": round(t2 / total_ctrl * 100,     1),
-        "neutral_possession_pct": round(neu / total_ctrl * 100,  1),
+        "team1_possession_pct": t1_pct,
+        "team2_possession_pct": t2_pct,
+        "neutral_possession_pct": 0.0,
         "control_coverage_pct": round((t1 + t2) / total_ctrl * 100, 1),
         "control_method": "team_continuity" if "team_control_source" in tracks else "visible_control",
         "possession_switches":  possession_switches,
@@ -2774,12 +2780,13 @@ def run_possession_stats(session_id: str, session: dict, task_id: str, sm: Sessi
         neu = int(np.sum(team_control == 0))
         total = t1 + t2 + neu or 1
 
+        t1_pct, t2_pct = _normalize_team_possession(t1, t2)
         result_data = {
             "control_method": data.get("control_method", "legacy"),
             "control_coverage_pct": round((t1+t2) / total * 100, 1),
-            "team1_pct":     round(t1  / total * 100, 1),
-            "team2_pct":     round(t2  / total * 100, 1),
-            "neutral_pct":   round(neu / total * 100, 1),
+            "team1_pct":     t1_pct,
+            "team2_pct":     t2_pct,
+            "neutral_pct":   0.0,
             "team1_color":   hex_colors.get(1, "#3498db"),
             "team2_color":   hex_colors.get(2, "#e74c3c"),
             "team1_seconds": round(t1  / fps, 1),
@@ -2796,31 +2803,37 @@ def run_possession_stats(session_id: str, session: dict, task_id: str, sm: Sessi
         _log_error("possession_stats", session_id, exc)
 
 
+def _normalize_team_possession(t1: int, t2: int) -> tuple[float, float]:
+    """Normalize Team 1 + Team 2 possession to 100.0% (no unknown/neutral slice)."""
+    known = int(t1) + int(t2)
+    if known <= 0:
+        return 0.0, 0.0
+    t1_pct = round(100.0 * int(t1) / known, 1)
+    return t1_pct, round(100.0 - t1_pct, 1)
+
+
 def _draw_possession_chart(data: dict, t1: int, t2: int, neu: int, output_path: Path):
     BG = "#1a1a2e"
     fig, (ax_pie, ax_bar) = plt.subplots(1, 2, figsize=(13, 6), facecolor=BG)
 
     known = t1 + t2
-    total = known + neu
-    coverage = known / total if total else 0
     ax_pie.set_facecolor(BG)
     ax_pie.set_axis_off()
-    ax_pie.set_title("Team assignment coverage", color="white", fontsize=14, fontweight="bold", pad=15)
-    if coverage >= .60 and known > 0:
-        # Only compare the two teams over attributable time. Keep the full
-        # denominator in metadata and show its coverage alongside the split.
-        share = round(100 * t1 / known, 1)
+    ax_pie.set_title("Ball Possession", color="white", fontsize=14, fontweight="bold", pad=15)
+    if known > 0:
+        t1_pct, t2_pct = _normalize_team_possession(t1, t2)
         wedges, _ = ax_pie.pie([t1, t2], colors=[data["team1_color"], data["team2_color"]],
                                startangle=90, wedgeprops=dict(width=.25, edgecolor=BG))
-        ax_pie.legend(wedges, [f"Team 1 {share:.1f}%", f"Team 2 {100-share:.1f}%"],
-                      loc="lower center", bbox_to_anchor=(.5,-.1), ncol=2,
+        ax_pie.legend(wedges, [f"Team 1 {t1_pct:.1f}%", f"Team 2 {t2_pct:.1f}%"],
+                      loc="lower center", bbox_to_anchor=(.5, -.1), ncol=2,
                       frameon=False, labelcolor="white", fontsize=11)
-        caption = "Share of assigned time"
+        ax_pie.text(.5, .53, f"{t1_pct:.0f}% : {t2_pct:.0f}%", transform=ax_pie.transAxes,
+                    ha="center", va="center", fontsize=30, color="#7dd3fc", fontweight="bold")
+        ax_pie.text(.5, .39, "Team 1 vs Team 2", transform=ax_pie.transAxes,
+                    ha="center", fontsize=12, color="white")
     else:
-        caption = "Insufficient coverage for a team split"
-    ax_pie.text(.5, .55, f"{100*coverage:.1f}%", transform=ax_pie.transAxes,
-                ha="center", va="center", fontsize=38, color="#7dd3fc", fontweight="bold")
-    ax_pie.text(.5, .39, caption, transform=ax_pie.transAxes, ha="center", fontsize=12, color="white")
+        ax_pie.text(.5, .50, "No possession data", transform=ax_pie.transAxes,
+                    ha="center", va="center", fontsize=14, color="#94a3b8")
 
     # 横条形图（时间）
     ax_bar.set_facecolor(BG)
@@ -5095,6 +5108,7 @@ def run_ai_summary(session_id: str, session: dict, task_id: str, sm: SessionMana
             print(f"[AI_SUMMARY] turnover transition stats failed (non-fatal): {_e!r}")
             turnover_stats = {"total_turnovers": 0, "team1": {}, "team2": {}, "tracked_player": None, "events": []}
 
+        t1_pct, t2_pct = _normalize_team_possession(t1, t2)
         stats_payload = {
             "video": {
                 "total_frames":   total_frames,
@@ -5104,9 +5118,9 @@ def run_ai_summary(session_id: str, session: dict, task_id: str, sm: SessionMana
             "possession": {
                 "method": data.get("control_method", "legacy"),
                 "coverage_pct": round((t1 + t2) / total_ctrl * 100, 1),
-                "team1_pct":      round(t1  / total_ctrl * 100, 1),
-                "team2_pct":      round(t2  / total_ctrl * 100, 1),
-                "neutral_pct":    round(neu / total_ctrl * 100, 1),
+                "team1_pct":      t1_pct,
+                "team2_pct":      t2_pct,
+                "neutral_pct":    0.0,
                 "team1_color":    hex_colors.get(1, "#3498db"),
                 "team2_color":    hex_colors.get(2, "#e74c3c"),
                 "switches":       int(data.get("possession_switches", 0)),
