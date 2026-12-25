@@ -363,13 +363,14 @@ export const preparePanorama = async (sessionId, periods) => {
     return pollJobResult(job.id, job.status_token, 12 * 60 * 1000);
 };
 
-export const startTrackingMulti = async (sessionId, segments, matchPeriodsFrames = null, clientFps = null, preparedPanorama = null) => {
+export const startTrackingMulti = async (sessionId, segments, matchPeriodsFrames = null, clientFps = null, preparedPanorama = null, analysisMode = 'player') => {
     const session = await getSession(sessionId);
 
     // matchPeriodsFrames: [{startFrame, endFrame}, ...] — sent to backend so
     // it can skip non-match frames in analysis + render
     const input = {
         action: 'track',
+        analysis_mode: analysisMode === 'coach' ? 'coach' : 'player',
         session_id: sessionId,
         video_url: session.video_url,
         segments,
@@ -392,6 +393,34 @@ export const startTrackingMulti = async (sessionId, segments, matchPeriodsFrames
     try { data = await res.json(); } catch (e) { if (!res.ok) throw new Error(`HTTP Error ${res.status}`); else throw e; }
     if (!res.ok) throw new Error(data.error || 'Failed to start multi-segment tracking');
     // Update session status to queued so backend worker won't mistake it for an already-running duplicate
+    await supabase.from('sessions').update({ status: 'queued' }).eq('id', sessionId);
+    return data;
+};
+
+export const startTeamAnalysis = async (sessionId, matchPeriodsFrames = null, clientFps = null, preparedPanorama = null) => {
+    const session = await getSession(sessionId);
+
+    const input = {
+        action: 'track',
+        analysis_mode: 'coach',
+        session_id: sessionId,
+        video_url: session.video_url,
+        client_fps: clientFps,
+        ...(preparedPanorama ? { prepared_panorama: preparedPanorama } : {}),
+        ...(matchPeriodsFrames && matchPeriodsFrames.length > 0
+            ? { match_periods: matchPeriodsFrames.map((p) => [p.startFrame, p.endFrame]) }
+            : {}),
+    };
+
+    const res = await authFetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input }),
+    });
+
+    let data;
+    try { data = await res.json(); } catch (e) { if (!res.ok) throw new Error(`HTTP Error ${res.status}`); else throw e; }
+    if (!res.ok) throw new Error(data.error || 'Failed to start team analysis');
     await supabase.from('sessions').update({ status: 'queued' }).eq('id', sessionId);
     return data;
 };
@@ -776,6 +805,7 @@ export default {
     startAnalysis,
     startTracking,
     startTrackingMulti,
+    startTeamAnalysis,
     analyzeFrame,
     queueFeature,
     askCoachQA,

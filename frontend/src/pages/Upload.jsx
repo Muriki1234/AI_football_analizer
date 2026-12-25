@@ -1,19 +1,26 @@
 import { localizedMessage } from '../i18n/messages';
 import { useState, useCallback, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import { useDropzone } from 'react-dropzone';
 import { motion, AnimatePresence } from 'framer-motion';
 import toast from 'react-hot-toast';
-import { HiCloudArrowUp, HiPlay, HiArrowRight, HiXMark } from 'react-icons/hi2';
+import { HiCloudArrowUp, HiPlay, HiArrowRight, HiXMark, HiUser, HiUsers } from 'react-icons/hi2';
 import { uploadVideo } from '../services/api';
 import { compressVideoIfNeeded, abortCompression } from '../utils/compressVideo';
 import { useProgress } from '../components/ProgressBar';
 import StepNav from '../components/StepNav';
 import { useLanguage } from '../i18n/LanguageContext';
+import { MODE_PLAYER, MODE_COACH, resolveMode, saveMode } from '../lib/workspaceMode';
 import './Upload.css';
 
 export default function Upload() {
     const { lang, t } = useLanguage();
+    const location = useLocation();
+    const [mode, setMode] = useState(() => resolveMode({ search: location.search, state: location.state }));
+    const zh = lang === 'zh';
+    const switchMode = (nextMode) => {
+        setMode(saveMode(nextMode));
+    };
     const [file, setFile] = useState(null);
     const [preview, setPreview] = useState(null);
     const [uploadPct, setUploadPct] = useState(0);
@@ -122,9 +129,9 @@ export default function Upload() {
 
     const goToTrim = () => {
         if (!uploadSuccess || !uploadedVideoId) return;
-        // Upload → MatchPeriods (Trimmer) → MultiSegmentConfig → Dashboard
-        navigate(`/trim?sessionId=${encodeURIComponent(uploadedVideoId)}`, {
-            state: { videoId: uploadedVideoId, sessionId: uploadedVideoId },
+        // Upload → MatchPeriods (Trimmer) → MultiSegmentConfig / Coach Team Analysis → Dashboard
+        navigate(`/trim?sessionId=${encodeURIComponent(uploadedVideoId)}&mode=${encodeURIComponent(mode)}`, {
+            state: { videoId: uploadedVideoId, sessionId: uploadedVideoId, mode },
         });
     };
 
@@ -138,8 +145,42 @@ export default function Upload() {
                 initial={{ opacity: 0, y: -20 }}
                 animate={{ opacity: 1, y: 0 }}
             >
+                <div style={{
+                    display: 'inline-flex', alignItems: 'center', gap: 6, marginBottom: 12,
+                    padding: 4, borderRadius: 999,
+                    background: 'rgba(15, 23, 42, 0.78)', border: '1px solid rgba(148, 163, 184, 0.22)',
+                }}>
+                    <button
+                        type="button"
+                        onClick={() => switchMode(MODE_PLAYER)}
+                        style={{
+                            display: 'inline-flex', alignItems: 'center', gap: 5,
+                            padding: '5px 12px', borderRadius: 999, border: 'none', cursor: 'pointer',
+                            fontSize: '0.8rem', fontWeight: 600,
+                            background: mode === MODE_PLAYER ? 'rgba(16, 185, 129, 0.22)' : 'transparent',
+                            color: mode === MODE_PLAYER ? '#6ee7b7' : '#94a3b8',
+                        }}
+                    >
+                        <HiUser /> {zh ? '球员个人版' : 'Player Mode'}
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => switchMode(MODE_COACH)}
+                        style={{
+                            display: 'inline-flex', alignItems: 'center', gap: 5,
+                            padding: '5px 12px', borderRadius: 999, border: 'none', cursor: 'pointer',
+                            fontSize: '0.8rem', fontWeight: 600,
+                            background: mode === MODE_COACH ? 'rgba(56, 189, 248, 0.22)' : 'transparent',
+                            color: mode === MODE_COACH ? '#7dd3fc' : '#94a3b8',
+                        }}
+                    >
+                        <HiUsers /> {zh ? '教练战术版' : 'Coach Mode'}
+                    </button>
+                </div>
                 <h1>{t('upload.title')}</h1>
-                <p>{t('upload.subtitle')}</p>
+                <p>{mode === MODE_COACH
+                    ? (zh ? '上传比赛录像，无需选人即可快速生成全队战术与片段复盘。' : 'Upload match footage for fast team-wide tactical & clip analysis.')
+                    : t('upload.subtitle')}</p>
             </motion.div>
 
             <AnimatePresence mode="wait">

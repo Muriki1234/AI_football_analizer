@@ -27,7 +27,7 @@ const CLIP_META = {
     sprint_burst: { zh: '高速冲刺', en: 'Sprints', icon: HiBolt, color: '#a855f7' },
 };
 
-export default function CoachReviewPanel({ coachReview, teamColors = {}, videoRef, lang = 'zh' }) {
+export default function CoachReviewPanel({ overall = null, coachReview, teamColors = {}, videoRef, lang = 'zh' }) {
     const zh = lang === 'zh';
     const [activeFilter, setActiveFilter] = useState('all');
     const [activeClipId, setActiveClipId] = useState(null);
@@ -97,7 +97,15 @@ export default function CoachReviewPanel({ coachReview, teamColors = {}, videoRe
         };
     }, [reelPlaying, filteredClips, videoRef]);
 
-    if (!coachReview || (!clips.length && !teamShape && !trainingFocus.length)) {
+    const first = Number(overall?.team1_possession_pct ?? 0);
+    const second = Number(overall?.team2_possession_pct ?? 0);
+    const assigned = first + second;
+    const hasPossession = Number.isFinite(assigned) && assigned > 0;
+    const t1Pct = hasPossession ? Math.round((1000 * first) / assigned) / 10 : 0;
+    const t2Pct = hasPossession ? Math.round((1000 - t1Pct * 10)) / 10 : 0;
+    const switches = overall?.possession_switches ?? null;
+
+    if (!hasPossession && (!coachReview || (!clips.length && !teamShape && !trainingFocus.length))) {
         return null;
     }
 
@@ -106,6 +114,36 @@ export default function CoachReviewPanel({ coachReview, teamColors = {}, videoRe
 
     return (
         <div className="coach-panel">
+            {/* 0. Clean 2-Team 100% Possession & Turnovers Card */}
+            {hasPossession && (
+                <div className="coach-card">
+                    <div className="coach-card__head">
+                        <span className="coach-card__title">
+                            <HiArrowPath /> {zh ? '两队控球率（100% 归一化）' : 'Team Possession (100%)'}
+                        </span>
+                        {switches !== null && (
+                            <span className="coach-badge">
+                                {zh ? `球权转换 ${switches}` : `${switches} Turnovers`}
+                            </span>
+                        )}
+                    </div>
+                    <div className="coach-poss-row">
+                        <span className="coach-poss-side">
+                            <span className="coach-dot" style={{ background: t1Color }} />
+                            {zh ? '一队' : 'Team 1'} <strong>{t1Pct.toFixed(1)}%</strong>
+                        </span>
+                        <span className="coach-poss-side">
+                            <strong>{t2Pct.toFixed(1)}%</strong> {zh ? '二队' : 'Team 2'}
+                            <span className="coach-dot" style={{ background: t2Color }} />
+                        </span>
+                    </div>
+                    <div className="coach-poss-bar">
+                        <span style={{ width: `${t1Pct}%`, background: t1Color }} />
+                        <span style={{ width: `${t2Pct}%`, background: t2Color }} />
+                    </div>
+                </div>
+            )}
+
             {/* 1. Auto-Tagged Coach Review Clips */}
             {clips.length > 0 && (
                 <div className="coach-card">

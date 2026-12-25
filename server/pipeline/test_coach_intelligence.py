@@ -101,3 +101,43 @@ def test_coach_review_package_shape_zones_and_clips():
     assert "sprint_burst" in clip_types
     assert "box_entry" in clip_types
     assert any(tf["category"] == "compactness" for tf in pkg["training_focus"])
+
+    pp = pkg["player_profile"]
+    assert pp is not None
+    assert pp["thirds_pct"] is not None
+    assert pp["channels_pct"] is not None
+    assert pp["touches_count"] >= 1
+    assert pp["sprints_count"] >= 1
+    assert len(pp["positioning_feedback"]) >= 1
+
+
+def test_coach_mode_without_target_player():
+    fps = 10.0
+    n = 150
+    players_frames = []
+    ball_frames = []
+    team_control = []
+
+    for i in range(n):
+        pframe = {
+            1: {"team": 1, "position_transformed": [20.0, 15.0], "bbox": [200, 200, 240, 280]},
+            2: {"team": 1, "position_transformed": [34.0, 30.0], "bbox": [300, 200, 340, 280]},
+            3: {"team": 1, "position_transformed": [48.0, 45.0], "bbox": [500, 200, 540, 280]},
+            4: {"team": 1, "position_transformed": [64.0, 55.0], "bbox": [650, 200, 690, 280]},
+            5: {"team": 2, "position_transformed": [60.0, 18.0], "bbox": [1100, 200, 1140, 280]},
+            6: {"team": 2, "position_transformed": [68.0, 32.0], "bbox": [1200, 200, 1240, 280]},
+            7: {"team": 2, "position_transformed": [76.0, 46.0], "bbox": [1300, 200, 1340, 280]},
+            8: {"team": 2, "position_transformed": [85.0, 56.0], "bbox": [1400, 200, 1440, 280]},
+        }
+        players_frames.append(pframe)
+        bx = 92.0 if i >= 110 else (22.0 if i < 60 else 55.0)
+        ball_frames.append({1: {"position_transformed": [bx, 34.0]}})
+        team_control.append(1 if i < 50 else 2)
+
+    tracks = {"players": players_frames, "ball": ball_frames}
+    pkg = compute_coach_review_package(tracks, {}, team_control, fps=fps, target_positions=None)
+    assert pkg["player_profile"] is None
+    assert pkg["team_shape"] is not None
+    clip_types = {c["type"] for c in pkg["coach_clips"]}
+    assert "turnover" in clip_types
+    assert "box_entry" in clip_types

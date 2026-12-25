@@ -4,7 +4,8 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import toast from 'react-hot-toast';
 import { HiArrowLeft, HiArrowRight, HiArrowPath, HiCheckCircle } from 'react-icons/hi2';
-import { analyzeFrame, getSession, preparePanorama } from '../services/api';
+import { analyzeFrame, getSession, preparePanorama, startTeamAnalysis } from '../services/api';
+import { MODE_COACH, resolveMode } from '../lib/workspaceMode';
 import PanoramaCalibration from '../components/PanoramaCalibration';
 import StepNav from '../components/StepNav';
 import { useLanguage } from '../i18n/LanguageContext';
@@ -66,6 +67,8 @@ export default function MultiSegmentConfig() {
     const query = new URLSearchParams(location.search);
     const sessionId =
         location.state?.sessionId || location.state?.videoId || query.get('sessionId');
+    const mode = resolveMode({ search: location.search, state: location.state });
+    const isCoachMode = mode === MODE_COACH;
 
     // Match periods come from /trim → location.state.matchPeriods (in seconds),
     // or get restored from session.extra.match_periods_sec on direct navigation.
@@ -121,11 +124,29 @@ export default function MultiSegmentConfig() {
         }
     }
 
-    function finishCalibration(fit) {
+    async function finishCalibration(fit) {
         ++calibrationRequest.current;
+        const prepared = fit ? { fit, reference: step.result.reference } : null;
+        if (isCoachMode) {
+            if (starting) return;
+            setStarting(true);
+            try {
+                const s_nav = await getSession(sessionId).catch(() => ({}));
+                const fps = Number(s_nav?.video_fps) || 25;
+                await startTeamAnalysis(sessionId, periodsFrames, fps, prepared);
+                toast.success(lang === 'zh' ? '已启动教练全队分析' : 'Started coach team analysis');
+                navigate(`/dashboard?sessionId=${encodeURIComponent(sessionId)}&mode=coach`, {
+                    state: { sessionId, videoId: sessionId, mode: MODE_COACH },
+                });
+            } catch (e) {
+                toast.error(localizedMessage(e?.message, lang, lang === 'zh' ? '启动全队分析失败' : 'Failed to start team analysis'));
+                setStarting(false);
+            }
+            return;
+        }
         setCalibrationStep({
             sessionId, status: 'done',
-            prepared: fit ? { fit, reference: step.result.reference } : null,
+            prepared,
         });
     }
 
@@ -358,7 +379,7 @@ export default function MultiSegmentConfig() {
             img_dims: s.imgDims,
         }));
         const s_nav = await getSession(sessionId).catch(() => ({}));
-        navigate(`/dashboard?sessionId=${encodeURIComponent(sessionId)}`, {
+        navigate(`/dashboard?sessionId=${encodeURIComponent(sessionId)}&mode=${encodeURIComponent(mode)}`, {
             state: {
                 sessionId,
                 videoId: sessionId,
@@ -366,6 +387,7 @@ export default function MultiSegmentConfig() {
                 matchPeriodsFrames: periodsFrames,
                 clientFps: s_nav.video_fps || 25,
                 preparedPanorama: step?.prepared,
+                mode,
             },
         });
     };
@@ -398,9 +420,14 @@ export default function MultiSegmentConfig() {
                 </div>
                 <StepNav />
                 <header className="config-page__header config-calibration__header">
-                    <h1>{zh ? '球场标定' : 'Pitch calibration'}</h1>
-                    <p>{zh ? '先标定球场，再选球员。看不清地标时可以跳过。'
-                        : 'Calibrate the pitch before picking a player. Skip if the landmarks are unclear.'}</p>
+                    <h1>{isCoachMode
+                        ? (zh ? '可选：球场标定（教练版）' : 'Optional: Pitch Calibration (Coach)')
+                        : (zh ? '球场标定（球员版）' : 'Pitch Calibration (Player)')}</h1>
+                    <p>{isCoachMode
+                        ? (zh ? '可选：标定 6–10 个地标以解锁精确米制防线高度与阵型纵深；也可以直接跳过开始全队分析。'
+                            : 'Optional: mark 6–10 pitch landmarks for metric defensive line & compactness, or skip straight to team analysis.')
+                        : (zh ? '先标定球场（建议 8 点），再锁定你自己。看不清地标时可以跳过。'
+                            : 'Calibrate the pitch (8 pts recommended) before locking onto yourself. Skip if landmarks are unclear.')}</p>
                 </header>
                 <section className="config-calibration__card">
                     {step?.status === 'loading' ? (
@@ -422,8 +449,10 @@ export default function MultiSegmentConfig() {
                         <p role="status">{zh ? '暂时无法生成全景。可以继续选择球员。'
                             : 'The panorama is unavailable. You can continue to player selection.'}</p>
                     )}
-                    <button type="button" className="btn btn-secondary" onClick={() => finishCalibration()}>
-                        {zh ? '跳过，选择球员' : 'Skip and pick a player'}
+                    <button type="button" className="btn btn-secondary" onClick={() => finishCalibration()} disabled={starting}>
+                        {isCoachMode
+                            ? (starting ? (zh ? '正在启动…' : 'Starting…') : (zh ? '跳过，直接开始全队分析' : 'Skip and start team analysis'))
+                            : (zh ? '跳过，选择球员' : 'Skip and pick a player')}
                     </button>
                     {step?.status === 'marking' && (
                         <PanoramaCalibration panorama={step.result.preview} chinese={zh} continueToPlayers
@@ -462,7 +491,9 @@ export default function MultiSegmentConfig() {
                 animate={{ opacity: 1, y: 0 }}
             >
                 <h1>
-                    {segmentCount === 1 ? t('config.pickSingle') : t('config.title')}
+                    {lang === 'zh'
+                        ? (segmentCount === 1 ? '锁定你自己（单段）' : '锁定你自己（多段高精度追踪）')
+                        : (segmentCount === 1 ? 'Lock onto yourself' : 'Lock onto yourself across segments')}
                 </h1>
                 <p>
                     {segmentCount === 1

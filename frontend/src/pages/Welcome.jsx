@@ -2,8 +2,9 @@ import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion as Motion, AnimatePresence } from 'framer-motion';
 import { IoFootball } from 'react-icons/io5';
-import { HiArrowRight, HiClock, HiXMark } from 'react-icons/hi2';
+import { HiArrowRight, HiClock, HiXMark, HiUser, HiUsers, HiCheckCircle } from 'react-icons/hi2';
 import { getRecentSessions, removeRecentSession, addRecentSession } from '../lib/recentSessions';
+import { MODE_PLAYER, MODE_COACH, getSavedMode, saveMode } from '../lib/workspaceMode';
 import { getSession, listMySessions } from '../services/api';
 import './Welcome.css';
 import { useAuth } from '../auth/AuthContext';
@@ -77,7 +78,14 @@ export default function Welcome() {
         }).catch((e) => {
             console.warn('Failed to seed recents from DB:', e);
         });
-        return () => { cancelled = true; };
+        const enterMode = (mode) => {
+        saveMode(mode);
+        navigate(`/upload?mode=${encodeURIComponent(mode)}`, { state: { mode } });
+    };
+
+    const zh = lang === 'zh';
+
+    return () => { cancelled = true; };
     }, [recents.length, user]);
 
     // Fetch live session data for each recent item on mount so we can show
@@ -101,7 +109,14 @@ export default function Welcome() {
             });
         });
 
-        return () => { cancelled = true; };
+        const enterMode = (mode) => {
+        saveMode(mode);
+        navigate(`/upload?mode=${encodeURIComponent(mode)}`, { state: { mode } });
+    };
+
+    const zh = lang === 'zh';
+
+    return () => { cancelled = true; };
     }, [recents]);
 
     const handleOpenRecent = async (sessionId) => {
@@ -110,29 +125,31 @@ export default function Welcome() {
             const s = await getSession(sessionId);
             const stage = sessionStage(s);
 
+            const targetMode = s?.analysis_mode || getSavedMode();
             if (stage?.tier === 'done' || stage?.tier === 'in-progress') {
                 // Analysis started or complete → show dashboard
-                navigate(`/dashboard?sessionId=${encodeURIComponent(sessionId)}`, {
-                    state: { sessionId },
+                navigate(`/dashboard?sessionId=${encodeURIComponent(sessionId)}&mode=${encodeURIComponent(targetMode)}`, {
+                    state: { sessionId, mode: targetMode },
                 });
                 return;
             }
 
             if (stage?.tier === 'needs-pick') {
-                // Match periods already saved → skip /trim, go straight to player pick
-                navigate(`/configure-multi?sessionId=${encodeURIComponent(sessionId)}`, {
+                // Match periods already saved → skip /trim, go straight to player pick / optional calib
+                navigate(`/configure-multi?sessionId=${encodeURIComponent(sessionId)}&mode=${encodeURIComponent(targetMode)}`, {
                     state: {
                         sessionId,
                         videoId: sessionId,
                         matchPeriods: s.match_periods_sec,
+                        mode: targetMode,
                     },
                 });
                 return;
             }
 
             // 'needs-trim' or unknown → start at the trim/periods page
-            navigate(`/trim?sessionId=${encodeURIComponent(sessionId)}`, {
-                state: { sessionId, videoId: sessionId },
+            navigate(`/trim?sessionId=${encodeURIComponent(sessionId)}&mode=${encodeURIComponent(targetMode)}`, {
+                state: { sessionId, videoId: sessionId, mode: targetMode },
             });
         } catch (e) {
             // Session deleted or network error — fall back to dashboard empty state
@@ -150,6 +167,13 @@ export default function Welcome() {
         removeRecentSession(sessionId);
         setRecents(getRecentSessions());
     };
+
+    const enterMode = (mode) => {
+        saveMode(mode);
+        navigate(`/upload?mode=${encodeURIComponent(mode)}`, { state: { mode } });
+    };
+
+    const zh = lang === 'zh';
 
     return (
         <div className="welcome">
@@ -201,45 +225,64 @@ export default function Welcome() {
                     {t('welcome.subtitle')}
                 </Motion.p>
 
-                {/* CTA Button */}
+                {/* Dual Role Entry Cards */}
                 <Motion.div
-                    className="welcome__cta-wrapper"
-                    initial={{ opacity: 0, scale: 0.8 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    transition={{ delay: 0.8, type: 'spring' }}
+                    className="welcome__mode-grid"
+                    initial={{ opacity: 0, y: 18 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ delay: 0.75, duration: 0.45 }}
                 >
-                    <div className="welcome__pulse-ring" />
-                    <div className="welcome__pulse-ring welcome__pulse-ring--delay" />
                     <button
-                        className="btn btn-primary btn-lg welcome__cta"
-                        onClick={() => navigate('/upload')}
+                        type="button"
+                        className="welcome__mode-card welcome__mode-card--player"
+                        onClick={() => enterMode(MODE_PLAYER)}
                     >
-                        {t('welcome.startAnalysis')}
-                        <HiArrowRight />
+                        <div className="welcome__mode-head">
+                            <span className="welcome__mode-icon welcome__mode-icon--player">
+                                <HiUser />
+                            </span>
+                            <span className="welcome__mode-tag">
+                                {zh ? '个人表现 · 8点高精度标定' : 'Individual · 8-pt Calibration'}
+                            </span>
+                        </div>
+                        <h2 className="welcome__mode-title">
+                            {zh ? '球员个人版' : 'Player Mode'}
+                        </h2>
+                        <ul className="welcome__mode-list">
+                            <li><HiCheckCircle /> {zh ? '跑动距离与最高冲刺速度' : 'Distance & peak sprint speed'}</li>
+                            <li><HiCheckCircle /> {zh ? '个人跑位热图与选位评估' : 'Personal positioning & zone profile'}</li>
+                            <li><HiCheckCircle /> {zh ? '每次触球与冲刺片段复盘' : 'Every touch & sprint clip review'}</li>
+                        </ul>
+                        <span className="welcome__mode-cta">
+                            {zh ? '进入球员版' : 'Start as Player'} <HiArrowRight />
+                        </span>
                     </button>
-                </Motion.div>
 
-                {/* Feature pills */}
-                <Motion.div
-                    className="welcome__features"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    transition={{ delay: 1.1 }}
-                >
-                    {(lang === 'zh'
-                        ? ['AI 姿态骨骼追踪', '多维热图引擎', '深度战术分析报告']
-                        : ['AI Pose Tracking', 'Spatial Heatmaps', 'Tactical Dossier']
-                    ).map((f, i) => (
-                        <Motion.span
-                            key={f}
-                            className="welcome__feature-pill"
-                            initial={{ opacity: 0, y: 10 }}
-                            animate={{ opacity: 1, y: 0 }}
-                            transition={{ delay: 1.2 + i * 0.1 }}
-                        >
-                            {f}
-                        </Motion.span>
-                    ))}
+                    <button
+                        type="button"
+                        className="welcome__mode-card welcome__mode-card--coach"
+                        onClick={() => enterMode(MODE_COACH)}
+                    >
+                        <div className="welcome__mode-head">
+                            <span className="welcome__mode-icon welcome__mode-icon--coach">
+                                <HiUsers />
+                            </span>
+                            <span className="welcome__mode-tag welcome__mode-tag--coach">
+                                {zh ? '全队复盘 · 免选人免强制标点' : 'Team Review · No Player Pick'}
+                            </span>
+                        </div>
+                        <h2 className="welcome__mode-title">
+                            {zh ? '教练战术版' : 'Coach Mode'}
+                        </h2>
+                        <ul className="welcome__mode-list">
+                            <li><HiCheckCircle /> {zh ? '两队 100% 控球与攻防三区' : '100% possession & pitch thirds'}</li>
+                            <li><HiCheckCircle /> {zh ? '阵型紧凑度与防线高度' : 'Team compactness & defensive line'}</li>
+                            <li><HiCheckCircle /> {zh ? '战术片段连播 + 画板 + 训练建议' : 'Clip reels, board & training drills'}</li>
+                        </ul>
+                        <span className="welcome__mode-cta welcome__mode-cta--coach">
+                            {zh ? '进入教练版' : 'Start as Coach'} <HiArrowRight />
+                        </span>
+                    </button>
                 </Motion.div>
 
                 <AnimatePresence>
@@ -264,7 +307,14 @@ export default function Welcome() {
                                 {recents.map((r) => {
                                     const stage = sessionStage(sessionMeta[r.id]);
                                     const isOpening = openingId === r.id;
-                                    return (
+                                    const enterMode = (mode) => {
+        saveMode(mode);
+        navigate(`/upload?mode=${encodeURIComponent(mode)}`, { state: { mode } });
+    };
+
+    const zh = lang === 'zh';
+
+    return (
                                         <li
                                             key={r.id}
                                             className={`welcome__recent-item${isOpening ? ' is-opening' : ''}`}

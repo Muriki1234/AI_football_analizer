@@ -256,3 +256,31 @@
     line-height: 1.45;
     color: #cbd5e1;
 }
+
+.coach-poss-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.78rem;
+    color: #cbd5e1;
+    margin-bottom: 6px;
+}
+
+.coach-poss-side {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.coach-poss-side strong {
+    font-size: 0.96rem;
+    color: #f8fafc;
+}
+
+.coach-poss-bar {
+    display: flex;
+    height: 10px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: rgba(30, 41, 59, 0.9);
+}

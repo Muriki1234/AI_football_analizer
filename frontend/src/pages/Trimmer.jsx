@@ -14,9 +14,10 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import toast from 'react-hot-toast';
 import {
-    HiArrowLeft, HiArrowRight, HiPlus, HiMinus, HiArrowPath,
+    HiArrowLeft, HiArrowRight, HiPlus, HiMinus, HiArrowPath, HiUser, HiUsers,
 } from 'react-icons/hi2';
-import { getSession, saveMatchPeriods } from '../services/api';
+import { getSession, saveMatchPeriods, startTeamAnalysis } from '../services/api';
+import { MODE_PLAYER, MODE_COACH, resolveMode, saveMode } from '../lib/workspaceMode';
 import StepNav from '../components/StepNav';
 import { useLanguage } from '../i18n/LanguageContext';
 import './Trimmer.css';
@@ -51,6 +52,12 @@ export default function Trimmer() {
     const query = new URLSearchParams(location.search);
     const sessionId =
         location.state?.sessionId || location.state?.videoId || query.get('sessionId');
+    const [mode, setMode] = useState(() => resolveMode({ search: location.search, state: location.state }));
+    const [startingCoach, setStartingCoach] = useState(false);
+    const zh = lang === 'zh';
+    const switchMode = (nextMode) => {
+        setMode(saveMode(nextMode));
+    };
 
     const [duration, setDuration] = useState(0);   // seconds
     const [videoUrl, setVideoUrl] = useState(null);
@@ -289,13 +296,46 @@ export default function Trimmer() {
         } catch (e) {
             console.warn('Failed to persist match periods (continuing anyway):', e);
         }
-        navigate(`/configure-multi?sessionId=${encodeURIComponent(sessionId)}`, {
+        navigate(`/configure-multi?sessionId=${encodeURIComponent(sessionId)}&mode=${encodeURIComponent(mode)}`, {
             state: {
                 sessionId,
                 videoId: sessionId,
                 matchPeriods: cleanPeriods,
+                mode,
             },
         });
+    };
+
+    const handleStartCoachFast = async () => {
+        if (!sessionId || startingCoach) return;
+        for (let i = 0; i < periods.length; i++) {
+            if (periods[i].end - periods[i].start < minPeriodSec) {
+                toast.error(t('trimmer.periodTooShort', { n: i + 1, min: minPeriodSec }));
+                return;
+            }
+        }
+        setStartingCoach(true);
+        const cleanPeriods = periods.map(({ start, end }) => ({ start, end }));
+        try {
+            await saveMatchPeriods(sessionId, cleanPeriods);
+        } catch (e) {
+            console.warn('Failed to persist match periods (continuing anyway):', e);
+        }
+        const fps = Number(sessionData?.video_fps) || 25;
+        const periodsInFrames = cleanPeriods.map(({ start, end }) => ({
+            startFrame: Math.max(0, Math.round(start * fps)),
+            endFrame: Math.max(1, Math.round(end * fps)),
+        }));
+        try {
+            await startTeamAnalysis(sessionId, periodsInFrames, fps, null);
+            toast.success(zh ? '已启动全队快速分析（免选人、免标点）' : 'Started fast team analysis');
+            navigate(`/dashboard?sessionId=${encodeURIComponent(sessionId)}&mode=coach`, {
+                state: { sessionId, videoId: sessionId, mode: MODE_COACH },
+            });
+        } catch (e) {
+            toast.error(localizedMessage(e?.message, lang, zh ? '启动全队分析失败' : 'Failed to start team analysis'));
+            setStartingCoach(false);
+        }
     };
 
     if (!sessionId) {
@@ -451,6 +491,32 @@ export default function Trimmer() {
 
                 <div className="periods-summary">
                     <span>
+                        <button
+                            type="button"
+                            onClick={() => switchMode(MODE_PLAYER)}
+                            style={{
+                                display: 'inline-flex', alignItems: 'center', gap: 4, marginRight: 6,
+                                padding: '3px 10px', borderRadius: 999, border: '1px solid rgba(148,163,184,0.22)',
+                                cursor: 'pointer', fontSize: '0.75rem', fontWeight: 600,
+                                background: mode === MODE_PLAYER ? 'rgba(16,185,129,0.2)' : 'transparent',
+                                color: mode === MODE_PLAYER ? '#6ee7b7' : '#94a3b8',
+                            }}
+                        >
+                            <HiUser /> {zh ? '球员版' : 'Player'}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => switchMode(MODE_COACH)}
+                            style={{
+                                display: 'inline-flex', alignItems: 'center', gap: 4, marginRight: 12,
+                                padding: '3px 10px', borderRadius: 999, border: '1px solid rgba(148,163,184,0.22)',
+                                cursor: 'pointer', fontSize: '0.75rem', fontWeight: 600,
+                                background: mode === MODE_COACH ? 'rgba(56,189,248,0.2)' : 'transparent',
+                                color: mode === MODE_COACH ? '#7dd3fc' : '#94a3b8',
+                            }}
+                        >
+                            <HiUsers /> {zh ? '教练版' : 'Coach'}
+                        </button>
                         {lang === 'zh' ? '有效比赛时间: ' : 'Match Duration: '}
                         <strong style={{ color: '#4ade80' }}>{fmt(totalMatchSec)}</strong>
                         {skippedSec > 0.5 && (
@@ -458,7 +524,7 @@ export default function Trimmer() {
                                 {' '}({lang === 'zh' ? `已剔除 ${fmt(skippedSec)}` : `skipping ${fmt(skippedSec)}`})
                             </span>
                         )}
-                        {periods.length > 1 && (
+                        {mode === MODE_PLAYER && periods.length > 1 && (
                             <span style={{ color: '#94a3b8' }}>
                                 {' '}— {lang === 'zh' ? `${periods.length} 个半场共需框选 ${periods.length * 4} 次球员` : `${periods.length}× 4 = ${periods.length * 4} player picks`}
                             </span>
@@ -466,14 +532,36 @@ export default function Trimmer() {
                     </span>
                 </div>
 
-                <div className="periods-cta">
-                    <button
-                        className="btn btn-primary btn-lg"
-                        onClick={handleContinue}
-                        disabled={!duration}
-                    >
-                        {t('trimmer.continueToPick')} <HiArrowRight />
-                    </button>
+                <div className="periods-cta" style={{ display: 'flex', flexWrap: 'wrap', gap: 12, justifyContent: 'center' }}>
+                    {mode === MODE_COACH ? (
+                        <>
+                            <button
+                                className="btn btn-primary btn-lg"
+                                onClick={handleStartCoachFast}
+                                disabled={!duration || startingCoach}
+                            >
+                                {startingCoach
+                                    ? (zh ? '正在启动…' : 'Starting…')
+                                    : (zh ? '一键开始全队分析（免标点、免选人）' : 'Start Team Analysis (No Calibration Needed)')}
+                                <HiArrowRight />
+                            </button>
+                            <button
+                                className="btn btn-secondary btn-lg"
+                                onClick={handleContinue}
+                                disabled={!duration || startingCoach}
+                            >
+                                {zh ? '可选：球场标定（解锁精确米制防线）' : 'Optional: Pitch Calibration (Metric Shape)'}
+                            </button>
+                        </>
+                    ) : (
+                        <button
+                            className="btn btn-primary btn-lg"
+                            onClick={handleContinue}
+                            disabled={!duration}
+                        >
+                            {t('trimmer.continueToPick')} <HiArrowRight />
+                        </button>
+                    )}
                 </div>
             </div>
         </div>

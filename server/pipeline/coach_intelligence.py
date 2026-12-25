@@ -582,11 +582,152 @@ def compute_coach_review_package(
                     "drill_en": f"Add a 3-zone switching-play SSG to reward quick switches to the weak {weak_en} flank.",
                 })
 
+    # ── 5. Player Positioning & Personal Review Profile (Player Mode) ──
+    player_profile: Optional[Dict[str, Any]] = None
+    has_target_input = bool(tracked_bboxes) or bool(target_positions)
+    if has_target_input:
+        player_pts: List[Tuple[float, float]] = []
+        team_votes: Dict[int, int] = {1: 0, 2: 0}
+        sample_step = max(1, int(round(fps / 3.0)))
+
+        for a, b in ranges:
+            for i in range(a, b):
+                matched_info = None
+                if i in tracked_bboxes:
+                    sx, sy, sw, sh = tracked_bboxes[i]
+                    scx, scy = sx + sw * 0.5, sy + sh * 0.5
+                    best_d = 1e9
+                    for info in (players_list[i] or {}).values():
+                        bb = info.get("bbox")
+                        if not bb or len(bb) < 4:
+                            continue
+                        d = ((0.5 * (bb[0] + bb[2]) - scx) ** 2 + (0.5 * (bb[1] + bb[3]) - scy) ** 2) ** 0.5
+                        if d < best_d:
+                            best_d = d
+                            matched_info = info
+                    if matched_info is not None and best_d <= max(sw, sh) * 1.2:
+                        mt = matched_info.get("team")
+                        if mt in (1, 2):
+                            team_votes[mt] += 1
+                    else:
+                        matched_info = None
+
+                if (i - a) % sample_step != 0:
+                    continue
+                xy = None
+                if target_positions and i in target_positions:
+                    tp = target_positions[i]
+                    if tp is not None and len(tp) >= 2:
+                        try:
+                            tx, ty = float(tp[0]), float(tp[1])
+                            if np.isfinite(tx) and np.isfinite(ty) and -5.0 <= tx <= PITCH_LENGTH_M + 5.0 and -5.0 <= ty <= PITCH_WIDTH_M + 5.0:
+                                xy = (
+                                    float(np.clip(tx, 0.0, PITCH_LENGTH_M)),
+                                    float(np.clip(ty, 0.0, PITCH_WIDTH_M)),
+                                )
+                        except (TypeError, ValueError):
+                            xy = None
+                if xy is None and matched_info is not None:
+                    xy = _extract_pitch_xy(matched_info)
+                if xy is not None:
+                    player_pts.append(xy)
+
+        if team_votes[1] > 0 or team_votes[2] > 0:
+            player_team = 1 if team_votes[1] >= team_votes[2] else 2
+        else:
+            player_team = left_team
+
+        touches_count = sum(1 for c in clips if c.get("type") == "player_touch")
+        sprints_count = sum(1 for c in clips if c.get("type") == "sprint_burst")
+
+        p_thirds = {"defensive": 0, "middle": 0, "attacking": 0}
+        p_channels = {"left": 0, "center": 0, "right": 0}
+        avg_pos = None
+        if player_pts:
+            pts_arr = np.asarray(player_pts, dtype=float)
+            avg_pos = [round(float(np.mean(pts_arr[:, 0])), 1), round(float(np.mean(pts_arr[:, 1])), 1)]
+            for px, py in player_pts:
+                zkey, _, _ = _zone_label_for_team(px, player_team, left_team)
+                p_thirds[zkey] += 1
+                rel_y = py if player_team == left_team else (PITCH_WIDTH_M - py)
+                if rel_y < PITCH_WIDTH_M / 3.0:
+                    p_channels["left"] += 1
+                elif rel_y < 2.0 * PITCH_WIDTH_M / 3.0:
+                    p_channels["center"] += 1
+                else:
+                    p_channels["right"] += 1
+            n_pts = float(len(player_pts))
+            thirds_pct = {k: round(100.0 * v / n_pts, 1) for k, v in p_thirds.items()}
+            channels_pct = {k: round(100.0 * v / n_pts, 1) for k, v in p_channels.items()}
+        else:
+            thirds_pct = None
+            channels_pct = None
+
+        positioning_feedback: List[Dict[str, str]] = []
+        if thirds_pct:
+            if thirds_pct["attacking"] >= 50.0:
+                positioning_feedback.append({
+                    "title_zh": f"前场站位积极（{thirds_pct['attacking']:.0f}% 在进攻三区）",
+                    "title_en": f"Aggressive final-third presence ({thirds_pct['attacking']:.0f}%)",
+                    "tip_zh": "你在前场投入度很高，建议回看丢球瞬间是否及时反抢或快速退回中场防守位置。",
+                    "tip_en": "Strong attacking occupancy — review clips right after turnovers to check counter-press and recovery runs.",
+                })
+            elif thirds_pct["defensive"] >= 55.0:
+                positioning_feedback.append({
+                    "title_zh": f"活动重心偏深（{thirds_pct['defensive']:.0f}% 在后场）",
+                    "title_en": f"Deep average positioning ({thirds_pct['defensive']:.0f}% in defensive third)",
+                    "tip_zh": "本场更多在后场防守/出球，建议检查我方持球时是否有前插接应与拉大纵向空间的机会。",
+                    "tip_en": "Most play stayed deep — check clips for chances to step higher and support build-up when your team wins the ball.",
+                })
+            else:
+                positioning_feedback.append({
+                    "title_zh": f"攻防衔接均衡（中场占 {thirds_pct['middle']:.0f}%）",
+                    "title_en": f"Balanced box-to-box positioning ({thirds_pct['middle']:.0f}% middle third)",
+                    "tip_zh": "活动范围覆盖中场枢纽区，重点复盘接球前观察肩后动作及第一脚向前出球选择。",
+                    "tip_en": "Good central coverage — focus clip review on pre-receive scanning and first forward passing options.",
+                })
+        if channels_pct:
+            top_ch = max(channels_pct, key=lambda k: channels_pct[k])
+            if channels_pct[top_ch] >= 55.0:
+                ch_zh = {"left": "左路", "center": "中路", "right": "右路"}[top_ch]
+                positioning_feedback.append({
+                    "title_zh": f"主要沿{ch_zh}活动（占比 {channels_pct[top_ch]:.0f}%）",
+                    "title_en": f"Concentrated on the {top_ch} channel ({channels_pct[top_ch]:.0f}%)",
+                    "tip_zh": f"你在{ch_zh}停留时间较多，可尝试根据球的位置适当内收接应或向弱侧转换创造空当。",
+                    "tip_en": f"High occupancy in the {top_ch} lane — look for moments to tuck inside or switch play when marked tightly.",
+                })
+        if touches_count > 0:
+            positioning_feedback.append({
+                "title_zh": f"共捕捉到 {touches_count} 次触球回合、{sprints_count} 次冲刺",
+                "title_en": f"{touches_count} touch sequences and {sprints_count} sprint bursts captured",
+                "tip_zh": "建议逐条点看下方触球片段，对比无球冲刺后是否有效甩开防守球员获得传球路线。",
+                "tip_en": "Step through each touch clip below and check how your sprint runs created passing lanes before receiving.",
+            })
+        elif sprints_count > 0:
+            positioning_feedback.append({
+                "title_zh": f"无球冲刺积极（{sprints_count} 次）",
+                "title_en": f"Active off-the-ball runs ({sprints_count} sprints)",
+                "tip_zh": "系统捕捉到多次高速跑动，可点开冲刺片段评估跑位时机是否与队友传球节奏同步。",
+                "tip_en": "Check sprint clips to see if run timing aligned with teammates' passing windows.",
+            })
+
+        player_profile = {
+            "team": player_team,
+            "avg_position_m": avg_pos,
+            "thirds_pct": thirds_pct,
+            "channels_pct": channels_pct,
+            "touches_count": touches_count,
+            "sprints_count": sprints_count,
+            "samples": len(player_pts),
+            "positioning_feedback": positioning_feedback[:3],
+        }
+
     return {
         "team_shape": team_shape or None,
         "attacking_zones": attacking_zones or None,
         "coach_clips": clips,
         "training_focus": training_focus[:3],
+        "player_profile": player_profile,
         "left_defending_team": left_team,
         "right_defending_team": right_team,
     }

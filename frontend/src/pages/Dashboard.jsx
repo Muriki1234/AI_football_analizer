@@ -9,6 +9,7 @@ import {
     HiUserGroup, HiSparkles, HiChartBar, HiMapPin, HiFire,
     HiPlayCircle, HiArrowDownTray, HiArrowsPointingOut,
     HiMagnifyingGlass, HiPlay, HiBolt, HiLockClosed,
+    HiUser, HiUsers, HiChevronDown, HiChevronUp,
 } from 'react-icons/hi2';
 import {
     startAnalysis,
@@ -34,9 +35,10 @@ import CanvasOverlay from '../components/CanvasOverlay';
 import MinimapOverlay from '../components/MinimapOverlay';
 import HeatmapCanvas from '../components/HeatmapCanvas';
 import TelestrationCanvas from '../components/TelestrationCanvas';
-import DataAnalysisPanel from '../components/DataAnalysisPanel';
+import PlayerWorkspacePanel from '../components/PlayerWorkspacePanel';
 import CoachReviewPanel from '../components/CoachReviewPanel';
 import PitchZoneAnalysisPanel from '../components/PitchZoneAnalysisPanel';
+import { MODE_PLAYER, MODE_COACH, resolveMode, saveMode } from '../lib/workspaceMode';
 import { useLanguage } from '../i18n/LanguageContext';
 import './Dashboard.css';
 
@@ -197,6 +199,14 @@ export default function Dashboard() {
     const [aiGenerating, setAiGenerating] = useState(false);
     const [aiGeneratingMode, setAiGeneratingMode] = useState(null); // 'team' | 'player' | null
     const [viewMode, setViewMode] = useState('team'); // 'team' = tactical review, 'player' = player dossier
+    const explicitMode = Boolean(query.get('mode') || location.state?.mode);
+    const [workspaceMode, setWorkspaceMode] = useState(() => resolveMode({ search: location.search, state: location.state }));
+    const [showBetaCharts, setShowBetaCharts] = useState(false);
+    const switchWorkspaceMode = (next) => {
+        const saved = saveMode(next);
+        setWorkspaceMode(saved);
+        setViewMode(saved === MODE_COACH ? 'team' : 'player');
+    };
     const [drawMode, setDrawMode] = useState(false);
     const [tacticalDrawings, setTacticalDrawings] = useState([]);
     const loadedDrawings = useRef(false);
@@ -512,7 +522,7 @@ export default function Dashboard() {
                         period_idx: seg.period_idx ?? 0,
                         img_dims: seg.img_dims,
                     }));
-                    await startTrackingMulti(sessionId, segments, matchPeriodsFrames, location.state?.clientFps, location.state?.preparedPanorama);
+                    await startTrackingMulti(sessionId, segments, matchPeriodsFrames, location.state?.clientFps, location.state?.preparedPanorama, workspaceMode);
                     toast.success(t('dashboard.trackingParallelSuccess', { count: segments.length }));
                 } else if (selectedBbox && Array.isArray(selectedBbox) && selectedBbox.length === 4) {
                     const [x1, y1, x2, y2] = selectedBbox;
@@ -663,6 +673,15 @@ export default function Dashboard() {
     }, [spatialRadarUrl]);
 
     const playerSummaryJson = session?.player_summary || null;
+    const summaryOverall = playerSummaryJson?.overall || playerSummaryJson || null;
+    const coachReviewData = playerSummaryJson?.coach_review || playerSummaryJson?.overall?.coach_review || null;
+    const summaryTeamColors = playerSummaryJson?.team_colors_hex || playerSummaryJson?.overall?.team_colors_hex || {};
+
+    useEffect(() => {
+        if (!explicitMode && (session?.analysis_mode === MODE_COACH || session?.analysis_mode === MODE_PLAYER)) {
+            setWorkspaceMode(session.analysis_mode);
+        }
+    }, [explicitMode, session?.analysis_mode]);
     
     const hasTeamSummary = Boolean(aiSummaryTeam && (aiSummaryTeam.report_markdown || aiSummaryTeam.summary));
     const hasPlayerSummary = Boolean(aiSummaryPlayer && (aiSummaryPlayer.report_markdown || aiSummaryPlayer.summary));
@@ -1097,6 +1116,28 @@ export default function Dashboard() {
                 style={{ top: topbarBottom, height: `calc(100dvh - ${topbarBottom}px)` }}
             >
                         <div className="drawer__list">
+                            {/* Dual Workspace Mode Switcher */}
+                            <div className="workspace-switcher" role="tablist" aria-label={lang === 'zh' ? '切换分析模式' : 'Switch workspace mode'}>
+                                <button
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={workspaceMode === MODE_PLAYER}
+                                    className={`workspace-switcher__btn ${workspaceMode === MODE_PLAYER ? 'is-active is-player' : ''}`}
+                                    onClick={() => switchWorkspaceMode(MODE_PLAYER)}
+                                >
+                                    <HiUser /> {lang === 'zh' ? '球员个人版' : 'Player Mode'}
+                                </button>
+                                <button
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={workspaceMode === MODE_COACH}
+                                    className={`workspace-switcher__btn ${workspaceMode === MODE_COACH ? 'is-active is-coach' : ''}`}
+                                    onClick={() => switchWorkspaceMode(MODE_COACH)}
+                                >
+                                    <HiUsers /> {lang === 'zh' ? '教练战术版' : 'Coach Mode'}
+                                </button>
+                            </div>
+
                             {/* Minimap toggle (stays as on/off switch) */}
                             <div className={`drawer__item ${minimapOn ? 'is-active' : ''}`}>
                                 <button
@@ -1125,32 +1166,86 @@ export default function Dashboard() {
                                 </button>
                             </div>
 
-                            {/* Data Analysis — always rendered */}
-                            <div className="drawer__item is-static">
-                                <div className="drawer__item-head drawer__item-head--static">
-                                    <HiChartBar />
-                                    <span>{t('dashboard.dataAnalysis')}</span>
+                            {/* Dedicated Workspace Body: Player Mode vs Coach Mode */}
+                            {workspaceMode === MODE_PLAYER ? (
+                                <div className="drawer__item is-static">
+                                    <div className="drawer__item-head drawer__item-head--static">
+                                        <HiUser />
+                                        <span>{lang === 'zh' ? '球员个人复盘' : 'Player Review'}</span>
+                                    </div>
+                                    <PlayerWorkspacePanel
+                                        playerSummary={playerSummaryJson}
+                                        coachReview={coachReviewData}
+                                        videoRef={heroVideoRef}
+                                        lang={lang}
+                                        onPickPlayer={() => navigate(`/configure-multi?sessionId=${encodeURIComponent(sessionId)}&mode=player`, {
+                                            state: { sessionId, videoId: sessionId, mode: MODE_PLAYER },
+                                        })}
+                                    />
+                                    {Object.entries(media[sessionId] || {}).map(([type, urls]) => {
+                                        if (!['heatmap', 'speed_chart', 'sprint_analysis', 'ai_summary_player'].includes(type)) return null;
+                                        const names = lang === 'zh'
+                                            ? { heatmap: '热力图', speed_chart: '速度图', sprint_analysis: '冲刺分析', ai_summary_player: '个人报告' }
+                                            : { heatmap: 'Heatmap', speed_chart: 'Speed chart', sprint_analysis: 'Sprints', ai_summary_player: 'Player report' };
+                                        const label = names[type] || (lang === 'zh' ? '分析文件' : 'Analysis file');
+                                        return urls[lang] && <a key={type} className="btn btn-ghost" href={taskResultUrl(sessionId, urls[lang])} target="_blank" rel="noreferrer">
+                                            {lang === 'zh' ? '打开' : 'Open '}{label}
+                                        </a>;
+                                    })}
                                 </div>
-                                <DataAnalysisPanel playerSummary={playerSummaryJson} />
-                                <CoachReviewPanel
-                                    coachReview={playerSummaryJson?.coach_review || playerSummaryJson?.overall?.coach_review}
-                                    teamColors={playerSummaryJson?.team_colors_hex || playerSummaryJson?.overall?.team_colors_hex}
-                                    videoRef={heroVideoRef}
-                                    lang={lang}
-                                />
-                                {Object.entries(media[sessionId] || {}).map(([type, urls]) => {
-                                    const chart = tacticalCharts.find(c => c.feature === type);
-                                    const names = lang === 'zh'
-                                        ? { minimap_replay: '小地图回放', heatmap: '热力图', speed_chart: '速度图', sprint_analysis: '冲刺分析', offside_var: '越位分析', ai_summary_team: '球队报告', ai_summary_player: '球员报告' }
-                                        : { minimap_replay: 'Minimap replay', heatmap: 'Heatmap', speed_chart: 'Speed chart', sprint_analysis: 'Sprints', offside_var: 'Offside review', ai_summary_team: 'Team report', ai_summary_player: 'Player report' };
-                                    const label = chart?.label || names[type] || (lang === 'zh' ? '分析文件' : 'Analysis file');
-                                    return urls[lang] && <a key={type} className="btn btn-ghost" href={taskResultUrl(sessionId, urls[lang])} target="_blank" rel="noreferrer">
-                                        {lang === 'zh' ? '打开' : 'Open '}{label}
-                                    </a>;
-                                })}
-                            </div>
+                            ) : (
+                                <div className="drawer__item is-static">
+                                    <div className="drawer__item-head drawer__item-head--static" style={{ justifyContent: 'space-between' }}>
+                                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                                            <HiUsers />
+                                            <span>{lang === 'zh' ? '教练全队战术复盘' : 'Coach Tactical Review'}</span>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            className="btn btn-xs btn-ghost"
+                                            onClick={() => navigate(`/configure-multi?sessionId=${encodeURIComponent(sessionId)}&mode=player`, {
+                                                state: { sessionId, videoId: sessionId, mode: MODE_PLAYER },
+                                            })}
+                                        >
+                                            {lang === 'zh' ? '点名深挖单人' : 'Inspect 1 Player'}
+                                        </button>
+                                    </div>
+                                    <CoachReviewPanel
+                                        overall={summaryOverall}
+                                        coachReview={coachReviewData}
+                                        teamColors={summaryTeamColors}
+                                        videoRef={heroVideoRef}
+                                        lang={lang}
+                                    />
+                                    {Object.entries(media[sessionId] || {}).map(([type, urls]) => {
+                                        const chart = tacticalCharts.find(c => c.feature === type);
+                                        const names = lang === 'zh'
+                                            ? { minimap_replay: '小地图回放', offside_var: '越位分析', ai_summary_team: '球队报告' }
+                                            : { minimap_replay: 'Minimap replay', offside_var: 'Offside review', ai_summary_team: 'Team report' };
+                                        const label = chart?.label || names[type];
+                                        if (!label) return null;
+                                        return urls[lang] && <a key={type} className="btn btn-ghost" href={taskResultUrl(sessionId, urls[lang])} target="_blank" rel="noreferrer">
+                                            {lang === 'zh' ? '打开' : 'Open '}{label}
+                                        </a>;
+                                    })}
+                                </div>
+                            )}
 
-                            {SHOW_EXPERIMENTAL_FEATURES && (<>
+                            {workspaceMode === MODE_COACH && SHOW_EXPERIMENTAL_FEATURES && (
+                            <div className="drawer__item is-static">
+                                <button
+                                    type="button"
+                                    className="drawer__item-head beta-accordion__toggle"
+                                    onClick={() => setShowBetaCharts((v) => !v)}
+                                    aria-expanded={showBetaCharts}
+                                >
+                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.6rem' }}>
+                                        <HiChartBar />
+                                        <span>{lang === 'zh' ? '进阶实验图表（Beta · 单机位仅供参考）' : 'Beta Tactical Charts (Single-Cam Estimate)'}</span>
+                                    </span>
+                                    {showBetaCharts ? <HiChevronUp /> : <HiChevronDown />}
+                                </button>
+                                {showBetaCharts && (<>
                             {/* Tactical Visual Dossier — Gallery */}
                             <div className="drawer__item is-static">
                                 <div className="drawer__item-head drawer__item-head--static" style={{ justifyContent: 'space-between' }}>
@@ -1260,6 +1355,8 @@ export default function Dashboard() {
                             </div>
 
                             </>)}
+                            </div>
+                            )}
 
                             {/* AI Analysis — generate-on-demand */}
                             <div className="drawer__item is-static">

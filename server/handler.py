@@ -715,8 +715,54 @@ def _action_track(session_id: str, s: dict, payload: dict, sm: SessionManager) -
             pass
 
     client_fps = payload.get("client_fps")
+    analysis_mode = str(payload.get("analysis_mode") or "player").strip().lower()
+    if analysis_mode not in ("player", "coach"):
+        analysis_mode = "player"
+    team_only = (
+        analysis_mode == "coach"
+        and not payload.get("segments")
+        and not payload.get("bbox")
+    )
 
     match_periods = _parse_match_periods(payload, total_frames_hint, client_fps=client_fps, actual_fps=actual_fps)
+
+    # Enforce minimum period length (point E).
+    # Real match videos (total ≥ 300s × 25fps = 7500 frames) keep the 30s minimum
+    # so SAMURAI has enough frames to build a reliable model.
+    # Short test clips (< 5 min) use a relaxed 3s minimum so the UI works during dev.
+    _fps_est = 25
+    _min_sec = 30 if total_frames_hint >= 300 * _fps_est else 3
+    MIN_PERIOD_FRAMES = _min_sec * _fps_est
+    for ps, pe in match_periods:
+        if pe - ps < MIN_PERIOD_FRAMES:
+            return {"error": f"Period {ps}..{pe} shorter than {_min_sec}s minimum"}
+
+    if team_only:
+        sm.update_status(
+            session_id,
+            "analyzing",
+            progress=2,
+            stage="coach_team_analysis_start",
+            analysis_mode="coach",
+            match_periods_frames=[list(p) for p in match_periods],
+        )
+        s_merged = dict(sm.get_session(session_id) or s)
+        s_merged["_prepared_panorama"] = payload.get("prepared_panorama")
+        s_merged.pop("samurai_cache_path", None)
+        s_merged.pop("_samurai_done_event", None)
+        try:
+            pipeline_tasks.run_global_analysis(session_id, s_merged, sm)
+        except Exception as e:
+            log.exception("Coach team-only analysis failed")
+            err = f"Coach team-only analysis failed: {e}"
+            try:
+                sm.update_status(session_id, "analysis_failed", error=err)
+            except Exception:
+                pass
+            return {"error": err}
+        sm.flush()
+        return {"ok": True, "session": sm.get_session(session_id)}
+
     segments = _parse_segments(payload, total_frames_hint=total_frames_hint, periods=match_periods, client_fps=client_fps, actual_fps=actual_fps)
     if not segments:
         return {"error": "Provide either bbox+frame or segments=[{frame,bbox},...]"}
@@ -767,21 +813,11 @@ def _action_track(session_id: str, s: dict, payload: dict, sm: SessionManager) -
             print(f"[BBOX-RESCALE] ⚠️  Could not verify bbox coords: {_e}",
                   flush=True)
 
-    # Enforce minimum period length (point E).
-    # Real match videos (total ≥ 300s × 25fps = 7500 frames) keep the 30s minimum
-    # so SAMURAI has enough frames to build a reliable model.
-    # Short test clips (< 5 min) use a relaxed 3s minimum so the UI works during dev.
-    _fps_est = 25
-    _min_sec = 30 if total_frames_hint >= 300 * _fps_est else 3
-    MIN_PERIOD_FRAMES = _min_sec * _fps_est
-    for ps, pe in match_periods:
-        if pe - ps < MIN_PERIOD_FRAMES:
-            return {"error": f"Period {ps}..{pe} shorter than {_min_sec}s minimum"}
-
     s_merged = {**s, "start_frame": segments[0]["start_frame"]}
     samurai_cache_path = str(sm.session_output_dir(session_id) / "samurai_tracking.pkl")
     sm.update_status(session_id, "tracking", progress=1,
                      stage="samurai_multi_start",
+                     analysis_mode=analysis_mode,
                      samurai_cache_path=samurai_cache_path,
                      match_periods_frames=[list(p) for p in match_periods])
 
@@ -977,7 +1013,7 @@ def handler(event: dict[str, Any]) -> dict[str, Any]:
 
 # 打印版本 + worker mode：方便从 RunPod 日志确认部署的是哪个 commit。
 # 每次 git push 都会改这个常量 → 看到老值就知道 image 没 rebuild。
-HANDLER_VERSION = "v99-coach-intelligence-gk-ref"
+HANDLER_VERSION = "v100-dual-mode-player-coach"
 
 # Print worker mode on import so RunPod logs make it obvious which pool we're on.
 print(f"[HANDLER] WORKER_MODE={WORKER_MODE} version={HANDLER_VERSION} "
